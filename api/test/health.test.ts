@@ -38,6 +38,7 @@ describe('health endpoints', () => {
     expect(response.headers['x-content-type-options']).toBe('nosniff');
     expect(response.headers['referrer-policy']).toBe('no-referrer');
     expect(response.headers['x-frame-options']).toBe('DENY');
+    expect(response.headers['content-security-policy']).toBe("frame-ancestors 'none'");
     // HSTS is production-only, so the test config must not send it.
     expect(response.headers['strict-transport-security']).toBeUndefined();
   });

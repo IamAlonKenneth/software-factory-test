@@ -185,17 +185,22 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   app.decorate('appDeps', deps);
   app.register(cookie, { secret: config.sessionSecret });
 
-  // SECURITY M3. The API only serves JSON, so a document CSP is disabled here
-  // (`contentSecurityPolicy: false`); frame protection is delivered as
-  // `X-Frame-Options: DENY` (the JSON-safe equivalent of `frame-ancestors 'none'`).
-  // The SPA carries the literal `frame-ancestors 'none'` directive — see
-  // web/vite.config.ts, web/public/_headers and docs/deploy/security-headers.md.
+  // SECURITY M3. The API only serves JSON, so helmet's document CSP is disabled
+  // (`contentSecurityPolicy: false`); frame protection is sent both as
+  // `X-Frame-Options: DENY` and as the single `frame-ancestors 'none'` directive
+  // below. The SPA carries the full CSP — see web/vite.config.ts,
+  // web/public/_headers and docs/deploy/security-headers.md.
   app.register(helmet, {
     contentSecurityPolicy: false,
     noSniff: true,
     referrerPolicy: { policy: 'no-referrer' },
     frameguard: { action: 'deny' },
     hsts: config.isProduction ? { maxAge: 15552000, includeSubDomains: true } : false,
+  });
+
+  app.addHook('onSend', async (_request, reply, payload) => {
+    reply.header('content-security-policy', "frame-ancestors 'none'");
+    return payload;
   });
 
   app.addHook('onRequest', async (request, reply) => {
