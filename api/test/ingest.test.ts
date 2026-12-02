@@ -238,6 +238,68 @@ describe('POST /api/v1/templates — ingest', () => {
     expect(response.json().error.code).toBe('invalid_request');
   });
 
+  it('returns 413 payload_too_large for a 530 KB html field (BUG-1)', async () => {
+    const response = await publish(
+      ctx.app,
+      apiKey,
+      payload({ html: 'x'.repeat(530 * 1024) }),
+    );
+    expect(response.statusCode).toBe(413);
+    expect(response.json().error.code).toBe('payload_too_large');
+    expect(response.json().error.details).toMatchObject({ field: 'html', limit: 524288 });
+    expect(await counts()).toEqual({ templates: 0, versions: 0, events: 0 });
+  });
+
+  it('returns 413 payload_too_large for an oversized plain_text field (BUG-1)', async () => {
+    const response = await publish(
+      ctx.app,
+      apiKey,
+      payload({ plain_text: 'x'.repeat(530 * 1024) }),
+    );
+    expect(response.statusCode).toBe(413);
+    expect(response.json().error.code).toBe('payload_too_large');
+    expect(response.json().error.details).toMatchObject({ field: 'plain_text' });
+  });
+
+  it('returns 413 for subject/preheader over 200 characters (BUG-1)', async () => {
+    const longSubject = await publish(ctx.app, apiKey, payload({ subject: 's'.repeat(201) }));
+    expect(longSubject.statusCode).toBe(413);
+    expect(longSubject.json().error.code).toBe('payload_too_large');
+    expect(longSubject.json().error.details).toMatchObject({ field: 'subject' });
+
+    const longPreheader = await publish(
+      ctx.app,
+      apiKey,
+      payload({ preheader: 'p'.repeat(201) }),
+    );
+    expect(longPreheader.statusCode).toBe(413);
+    expect(longPreheader.json().error.details).toMatchObject({ field: 'preheader' });
+  });
+
+  it('returns 413 for more than 20 tags and 50 variables (BUG-1)', async () => {
+    const tags = Array.from({ length: 21 }, (_, index) => `tag-${index}`);
+    const tooManyTags = await publish(ctx.app, apiKey, payload({ tags }));
+    expect(tooManyTags.statusCode).toBe(413);
+    expect(tooManyTags.json().error.code).toBe('payload_too_large');
+    expect(tooManyTags.json().error.details).toMatchObject({ field: 'tags' });
+
+    const variables = Array.from({ length: 51 }, (_, index) => ({ name: `v${index}` }));
+    const tooManyVariables = await publish(ctx.app, apiKey, payload({ variables }));
+    expect(tooManyVariables.statusCode).toBe(413);
+    expect(tooManyVariables.json().error.code).toBe('payload_too_large');
+    expect(tooManyVariables.json().error.details).toMatchObject({ field: 'variables' });
+  });
+
+  it('returns 413 payload_too_large when the body exceeds the 1 MB transport limit', async () => {
+    const response = await publish(
+      ctx.app,
+      apiKey,
+      payload({ html: 'x'.repeat(1024 * 1024 + 2048) }),
+    );
+    expect(response.statusCode).toBe(413);
+    expect(response.json().error.code).toBe('payload_too_large');
+  });
+
   it('returns 415 unsupported_media_type for a non-JSON body', async () => {
     const response = await ctx.app.inject({
       method: 'POST',

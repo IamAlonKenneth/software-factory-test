@@ -133,21 +133,21 @@ describe('GET /api/v1/templates — list', () => {
 
   it('returns the envelope with exact pagination math', async () => {
     const body = await list('?size=2&page=1');
-    expect(body.page).toEqual({ number: 1, size: 2, total: 5, has_more: true });
+    expect(body.page).toEqual({ number: 1, size: 2, total: 4, has_more: true });
     expect(body.data).toHaveLength(2);
 
     const lastPage = await list('?size=2&page=3');
-    expect(lastPage.page).toEqual({ number: 3, size: 2, total: 5, has_more: false });
-    expect(lastPage.data).toHaveLength(1);
+    expect(lastPage.page).toEqual({ number: 2, size: 2, total: 4, has_more: false });
+    expect(lastPage.data).toHaveLength(2);
   });
 
   it('clamps page below 1 to 1 and past the last page to the last page', async () => {
     expect((await list('?size=2&page=0')).page.number).toBe(1);
     expect((await list('?size=2&page=-7')).page.number).toBe(1);
     const pastEnd = await list('?size=2&page=99');
-    expect(pastEnd.page.number).toBe(3);
+    expect(pastEnd.page.number).toBe(2);
     expect(pastEnd.page.has_more).toBe(false);
-    expect(pastEnd.data).toHaveLength(1);
+    expect(pastEnd.data).toHaveLength(2);
   });
 
   it('clamps size to 1..100 with a default of 24', async () => {
@@ -186,7 +186,7 @@ describe('GET /api/v1/templates — list', () => {
     expect(copyOnly.page.total).toBe(2);
 
     const copyOrDesign = await list('?source_agent=copy-agent&source_agent=design-agent');
-    expect(copyOrDesign.page.total).toBe(4);
+    expect(copyOrDesign.page.total).toBe(3);
     expect(
       new Set(copyOrDesign.data.map((row: { source_agent: string }) => row.source_agent)),
     ).toEqual(new Set(['copy-agent', 'design-agent']));
@@ -198,21 +198,48 @@ describe('GET /api/v1/templates — list', () => {
     expect((await list('?status=archived')).page.total).toBe(1);
   });
 
+  it('defaults to active + draft so a fresh publish is visible (BUG-2 / D1)', async () => {
+    const body = await list('');
+    expect(body.page.total).toBe(4);
+    const slugs = body.data.map((row: { slug: string }) => row.slug);
+    expect(slugs).toContain('mid-receipt'); // a draft
+    expect(slugs).not.toContain('winback-note'); // archived is opt-in
+  });
+
+  it('accepts repeated and comma-separated status values', async () => {
+    const repeated = await list('?status=active&status=draft');
+    expect(repeated.page.total).toBe(4);
+
+    const withArchived = await list('?status=active&status=draft&status=archived');
+    expect(withArchived.page.total).toBe(5);
+
+    const comma = await list('?status=active,draft');
+    expect(comma.page.total).toBe(4);
+  });
+
+  it('rejects an unknown status value with 400 invalid_request', async () => {
+    const response = await ctx.app.inject({
+      method: 'GET',
+      url: '/api/v1/templates?status=published',
+    });
+    expect(response.statusCode).toBe(400);
+    expect(response.json().error.code).toBe('invalid_request');
+  });
+
   it('sorts by name ascending and updated_at descending', async () => {
     const byName = await list('?sort=name');
     expect(byName.data.map((row: { name: string }) => row.name)).toEqual([
       'Alpha Welcome',
       'Cart Reminder',
       'Mid Receipt',
-      'Winback Note',
       'Zeta Welcome',
     ]);
 
     const byUpdated = await list('?sort=updated_at');
-    expect(byUpdated.data[0].slug).toBe('winback-note');
+    expect(byUpdated.data[0].slug).toBe('cart-reminder');
 
     const byCreated = await list('?sort=created_at');
-    expect(byCreated.page.total).toBe(5);
+    expect(byCreated.page.total).toBe(4);
   });
 
   it('returns current_version metadata in each row', async () => {

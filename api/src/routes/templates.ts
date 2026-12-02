@@ -88,16 +88,14 @@ const PUBLISH_SCHEMA = {
     category: { type: 'string', maxLength: 64 },
     tags: {
       type: 'array',
-      maxItems: 20,
       items: { type: 'string', maxLength: 40 },
     },
-    subject: { type: 'string', minLength: 1, maxLength: 200 },
-    preheader: { type: 'string', maxLength: 200 },
-    html: { type: 'string', minLength: 1, maxLength: 524288 },
-    plain_text: { type: ['string', 'null'], maxLength: 524288 },
+    subject: { type: 'string', minLength: 1 },
+    preheader: { type: 'string' },
+    html: { type: 'string', minLength: 1 },
+    plain_text: { type: ['string', 'null'] },
     variables: {
       type: 'array',
-      maxItems: 50,
       items: {
         type: 'object',
         additionalProperties: false,
@@ -115,6 +113,56 @@ const PUBLISH_SCHEMA = {
     },
   },
 } as const;
+
+// QA BUG-1: field caps are enforced here, not in the JSON Schema, so an
+// over-limit field maps to 413 payload_too_large instead of Fastify's 400.
+const MAX_HTML_BYTES = 524288;
+const MAX_SUBJECT_CHARS = 200;
+const MAX_PREHEADER_CHARS = 200;
+const MAX_TAGS = 20;
+const MAX_VARIABLES = 50;
+
+function tooLarge(field: string, limit: number): never {
+  throw new ApiError(
+    'payload_too_large',
+    413,
+    `Field '${field}' exceeds its ${limit}-character limit.`,
+    { field, limit },
+  );
+}
+
+export function assertPayloadCaps(body: PublishBody): void {
+  if (body.html.length > MAX_HTML_BYTES) tooLarge('html', MAX_HTML_BYTES);
+  if ((body.plain_text ?? '').length > MAX_HTML_BYTES) tooLarge('plain_text', MAX_HTML_BYTES);
+  if (body.subject.length > MAX_SUBJECT_CHARS) tooLarge('subject', MAX_SUBJECT_CHARS);
+  if ((body.preheader ?? '').length > MAX_PREHEADER_CHARS) {
+    tooLarge('preheader', MAX_PREHEADER_CHARS);
+  }
+  if ((body.tags ?? []).length > MAX_TAGS) tooLarge('tags', MAX_TAGS);
+  if ((body.variables ?? []).length > MAX_VARIABLES) tooLarge('variables', MAX_VARIABLES);
+}
+
+const TEMPLATE_STATUSES: TemplateRow['status'][] = ['draft', 'active', 'archived'];
+
+/**
+ * QA BUG-2 / ADR 0003 D1: the gallery defaults to active + draft so a first
+ * publish (which lands as draft) is visible. `status` accepts repeated values
+ * (`?status=active&status=draft`); archived stays opt-in.
+ */
+function parseStatusFilter(value: unknown): TemplateRow['status'][] {
+  const raw = toArray(value);
+  if (raw.length === 0) return ['active', 'draft'];
+  const statuses = raw
+    .flatMap((entry) => entry.split(','))
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  for (const status of statuses) {
+    if (!TEMPLATE_STATUSES.includes(status as TemplateRow['status'])) {
+      throw new ApiError('invalid_request', 400, 'Unknown status filter.', { field: 'status' });
+    }
+  }
+  return Array.from(new Set(statuses)) as TemplateRow['status'][];
+}
 
 export function contentHash(html: string, subject: string): string {
   return createHash('sha256').update(`${html}\n${subject}`, 'utf8').digest('hex');
@@ -532,6 +580,7 @@ export function registerTemplateRoutes(app: FastifyInstance, deps: AppDeps): voi
       if (!agent) throw new ApiError('unauthenticated', 401, 'Missing API key.');
       const idempotencyKey = idempotencyKeyOf(request);
       const body = request.body;
+      assertPayloadCaps(body);
       assertUniqueVariableNames(body.variables ?? []);
 
       let result: IngestOutcome | undefined;
@@ -573,16 +622,10 @@ export function registerTemplateRoutes(app: FastifyInstance, deps: AppDeps): voi
       const q = typeof request.query.q === 'string' ? request.query.q.trim() : '';
       const category =
         typeof request.query.category === 'string' ? request.query.category.trim() : '';
-      const status = typeof request.query.status === 'string' ? request.query.status.trim() : '';
+      const statuses = parseStatusFilter(request.query.status);
       const tags = toArray(request.query.tag);
       const sourceAgents = toArray(request.query.source_agent);
       const sortRaw = typeof request.query.sort === 'string' ? request.query.sort : 'updated_at';
-
-      if (status !== '' && !['draft', 'active', 'archived'].includes(status)) {
-        throw new ApiError('invalid_request', 400, 'Unknown status filter.', {
-          field: 'status',
-        });
-      }
 
       const params: unknown[] = [];
       const conditions: string[] = [];
@@ -595,7 +638,9 @@ export function registerTemplateRoutes(app: FastifyInstance, deps: AppDeps): voi
         conditions.push(`t.search_tsv @@ plainto_tsquery('english', ${add(q)})`);
       }
       if (category !== '') conditions.push(`t.category = ${add(category)}`);
-      if (status !== '') conditions.push(`t.status = ${add(status)}::template_status`);
+      if (statuses.length > 0) {
+        conditions.push(`t.status = ANY(${add(statuses)}::template_status[])`);
+      }
       if (sourceAgents.length > 0) {
         conditions.push(`t.source_agent = ANY(${add(sourceAgents)}::text[])`);
       }
