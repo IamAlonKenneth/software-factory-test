@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Local dev entrypoint: verifies Postgres, migrates, seeds an empty database, runs the API.
+# Local dev entrypoint: verifies Postgres, migrates, seeds an empty database, then
+# starts the API (3000) and the Vite dev server (5173, proxying /api -> 3000).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -27,4 +28,4 @@ else
   echo "Templates already present (${TEMPLATE_COUNT}); skipping seed."
 fi
 
-exec pnpm --filter api dev
+exec pnpm --parallel --filter api --filter web run dev

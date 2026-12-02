@@ -9,9 +9,9 @@
     "dev": "bash scripts/dev.sh",
     "db:migrate": "node scripts/migrate.mjs",
     "seed": "tsx scripts/seed.ts",
-    "test": "pnpm db:migrate && pnpm --filter api test",
-    "build": "pnpm --filter api build",
-    "typecheck": "pnpm --filter api typecheck"
+    "test": "pnpm --filter api test && pnpm --filter web test",
+    "build": "pnpm --filter api build && pnpm --filter web build",
+    "typecheck": "pnpm --filter api typecheck && pnpm --filter web typecheck"
   },
   "devDependencies": {
     "dotenv": "^16.4.5",
