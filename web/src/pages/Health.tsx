@@ -43,6 +43,8 @@ export function Health(): JSX.Element {
   }, [check]);
 
   const degraded = error || health?.status === 'unavailable';
+  const databaseOk = !error && health?.checks.database === 'ok';
+  const storageOk = !error && health?.checks.object_storage === 'ok';
 
   if (loading) {
     return (
@@ -95,19 +97,15 @@ export function Health(): JSX.Element {
         </article>
         <article className="card health-card">
           <h2>Database</h2>
-          <p className={`health-state ${health?.checks.database === 'ok' ? 'is-up' : 'is-down'}`}>
-            {health?.checks.database === 'ok' ? 'Connected' : 'Degraded'}
+          <p className={`health-state ${databaseOk ? 'is-up' : 'is-down'}`}>
+            {databaseOk ? 'Connected' : 'Degraded'}
           </p>
           <p className="health-detail">Postgres · read/write</p>
         </article>
         <article className="card health-card">
           <h2>Object storage</h2>
-          <p
-            className={`health-state ${
-              health?.checks.object_storage === 'ok' ? 'is-up' : 'is-down'
-            }`}
-          >
-            {health?.checks.object_storage === 'ok' ? 'Connected' : 'Degraded'}
+          <p className={`health-state ${storageOk ? 'is-up' : 'is-down'}`}>
+            {storageOk ? 'Connected' : 'Degraded'}
           </p>
           <p className="health-detail">Stores template HTML and assets</p>
         </article>
