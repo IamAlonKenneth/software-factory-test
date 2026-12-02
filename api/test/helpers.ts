@@ -32,7 +32,7 @@ export async function makeApp(): Promise<TestContext> {
 export async function resetDb(db: Db): Promise<void> {
   await db.query(
     `TRUNCATE TABLE ingest_event, thumbnail_job, template_version, audit_log,
-                    api_key, email_template RESTART IDENTITY CASCADE`,
+                    api_key, admin_session, email_template RESTART IDENTITY CASCADE`,
   );
 }
 

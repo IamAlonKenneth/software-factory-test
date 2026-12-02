@@ -4,7 +4,12 @@ import Fastify, {
   type FastifyServerOptions,
 } from 'fastify';
 import cookie from '@fastify/cookie';
+import helmet from '@fastify/helmet';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
+import dotenv from 'dotenv';
 import { createDb, type Db } from './db.js';
 import { createStorage, type StorageDriver } from './storage/index.js';
 import { RateLimiter, registerAuthRoutes } from './auth.js';
@@ -15,6 +20,7 @@ import { ApiError, errorEnvelope, type ErrorCode } from './errors.js';
 export interface AppConfig {
   adminPassword: string;
   sessionSecret: string;
+  isProduction: boolean;
   storageDriver: 'fs' | 's3';
   storageDir: string;
   publicBaseUrl: string;
@@ -30,6 +36,8 @@ export interface AppDeps {
   storage: StorageDriver;
   config: AppConfig;
   limiter: RateLimiter;
+  /** Failures-only limiter for POST /auth/login (5 per 15 minutes per IP). */
+  loginLimiter: RateLimiter;
 }
 
 declare module 'fastify' {
@@ -38,10 +46,70 @@ declare module 'fastify' {
   }
 }
 
+// The literals that have been published in this repository. They are always
+// rejected, even if `.env.example` is later edited to say something else.
+const PUBLISHED_CREDENTIALS = new Set([
+  'admin-dev-password',
+  'dev-only-session-secret-change-me-please',
+]);
+
+function exampleEnvPaths(): string[] {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  return [
+    path.resolve(here, '..', '..', '.env.example'), // repo root, from api/src
+    path.resolve(process.cwd(), '.env.example'),
+    path.resolve(process.cwd(), '..', '.env.example'),
+  ];
+}
+
+/** Values an operator could have copied from `.env.example` and never changed. */
+function shippedCredentialValues(): Set<string> {
+  const values = new Set(PUBLISHED_CREDENTIALS);
+  for (const file of exampleEnvPaths()) {
+    try {
+      if (!fs.existsSync(file)) continue;
+      const parsed = dotenv.parse(fs.readFileSync(file));
+      for (const name of ['ADMIN_PASSWORD', 'SESSION_SECRET']) {
+        const value = parsed[name]?.trim();
+        if (value) values.add(value);
+      }
+      break;
+    } catch {
+      // A missing/unreadable example file must not stop the app; the built-in
+      // deny list above still covers the published values.
+    }
+  }
+  return values;
+}
+
+/**
+ * SECURITY H2 / ADR 0003 D3: credentials fail closed in every environment. No
+ * password or session secret is ever inferred from code, and a value copied from
+ * `.env.example` is refused rather than accepted silently.
+ */
+function requireSecret(env: NodeJS.ProcessEnv, name: string, shipped: Set<string>): string {
+  const value = (env[name] ?? '').trim();
+  if (value.length === 0) {
+    throw new Error(`${name} is required. Set it to a unique value of at least 12 characters.`);
+  }
+  if (value.length < 12) {
+    throw new Error(`${name} must be at least 12 characters long.`);
+  }
+  if (shipped.has(value)) {
+    throw new Error(
+      `${name} is set to a value published in .env.example. ` +
+        'Choose a unique value of at least 12 characters before starting.',
+    );
+  }
+  return value;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const shipped = shippedCredentialValues();
   return {
-    adminPassword: env.ADMIN_PASSWORD ?? 'admin-dev-password',
-    sessionSecret: env.SESSION_SECRET ?? 'dev-only-session-secret-change-me-please',
+    adminPassword: requireSecret(env, 'ADMIN_PASSWORD', shipped),
+    sessionSecret: requireSecret(env, 'SESSION_SECRET', shipped),
+    isProduction: env.NODE_ENV === 'production',
     storageDriver: env.STORAGE_DRIVER === 's3' ? 's3' : 'fs',
     storageDir: env.STORAGE_DIR ?? './var/storage',
     publicBaseUrl: env.PUBLIC_BASE_URL ?? 'http://127.0.0.1:3000/assets',
@@ -93,7 +161,13 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   const storage =
     options.storage ??
     createStorage(config.storageDriver, config.storageDir, config.publicBaseUrl);
-  const deps: AppDeps = { db, storage, config, limiter: new RateLimiter() };
+  const deps: AppDeps = {
+    db,
+    storage,
+    config,
+    limiter: new RateLimiter(),
+    loginLimiter: new RateLimiter(5, 15 * 60_000),
+  };
 
   const serverOptions: FastifyServerOptions = {
     logger: options.logger === true ? { level: config.logLevel } : false,
@@ -110,6 +184,19 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
 
   app.decorate('appDeps', deps);
   app.register(cookie, { secret: config.sessionSecret });
+
+  // SECURITY M3. The API only serves JSON, so a document CSP is disabled here
+  // (`contentSecurityPolicy: false`); frame protection is delivered as
+  // `X-Frame-Options: DENY` (the JSON-safe equivalent of `frame-ancestors 'none'`).
+  // The SPA carries the literal `frame-ancestors 'none'` directive — see
+  // web/vite.config.ts, web/public/_headers and docs/deploy/security-headers.md.
+  app.register(helmet, {
+    contentSecurityPolicy: false,
+    noSniff: true,
+    referrerPolicy: { policy: 'no-referrer' },
+    frameguard: { action: 'deny' },
+    hsts: config.isProduction ? { maxAge: 15552000, includeSubDomains: true } : false,
+  });
 
   app.addHook('onRequest', async (request, reply) => {
     reply.header('x-request-id', request.id);

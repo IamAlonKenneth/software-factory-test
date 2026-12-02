@@ -7,6 +7,12 @@ import { ApiError } from './errors.js';
 export const API_KEY_HEADER = 'x-api-key';
 export const ADMIN_COOKIE = 'tg_admin';
 export const WRITE_SCOPE = 'templates:write';
+export const ADMIN_SESSION_TTL_SECONDS = 24 * 60 * 60;
+
+/** SECURITY M2: browsers only accept `__Host-` cookies with Secure + Path=/ + no Domain. */
+export function adminCookieName(isProduction: boolean): string {
+  return isProduction ? `__Host-${ADMIN_COOKIE}` : ADMIN_COOKIE;
+}
 
 export interface ApiKeyRow {
   id: string;
@@ -15,6 +21,10 @@ export interface ApiKeyRow {
   key_hash: string;
   scopes: string[];
   status: 'active' | 'revoked';
+}
+
+interface AdminSessionRow {
+  id: string;
 }
 
 export interface GeneratedApiKey {
@@ -27,6 +37,7 @@ declare module 'fastify' {
   interface FastifyRequest {
     apiKey?: ApiKeyRow;
     isAdmin?: boolean;
+    adminSessionId?: string;
   }
 }
 
@@ -64,6 +75,27 @@ export async function authenticateApiKey(db: Db, raw: string): Promise<ApiKeyRow
   return row;
 }
 
+/**
+ * SECURITY M1: the cookie carries a random 128-bit session id, and every request
+ * re-checks the server-side row. Logout revokes the row, so a captured cookie
+ * stops working immediately instead of surviving until its Max-Age.
+ */
+async function liveAdminSession(
+  deps: AppDeps,
+  request: FastifyRequest,
+): Promise<AdminSessionRow | null> {
+  const signed = request.cookies?.[adminCookieName(deps.config.isProduction)];
+  if (!signed) return null;
+  const result = request.unsignCookie(signed);
+  if (result.valid !== true || !result.value) return null;
+  const { rows } = await deps.db.query<AdminSessionRow>(
+    `SELECT id FROM admin_session
+      WHERE id = $1 AND revoked_at IS NULL AND expires_at > now()`,
+    [result.value],
+  );
+  return rows[0] ?? null;
+}
+
 /** preHandler for agent write endpoints. */
 export async function requireApiKey(
   this: FastifyInstance,
@@ -76,34 +108,25 @@ export async function requireApiKey(
   request.apiKey = await authenticateApiKey(db, raw);
 }
 
-export function isAdminSession(request: FastifyRequest): boolean {
-  const signed = request.cookies?.[ADMIN_COOKIE];
-  if (!signed) return false;
-  const result = request.unsignCookie(signed);
-  return result.valid === true && result.value === 'admin';
-}
-
 /**
- * preHandler for admin-only routes. Missing/invalid session is 401, except when a
- * valid agent API key is presented (an authenticated non-admin) which is 403.
+ * preHandler for admin-only routes. Missing/invalid/revoked session is 401,
+ * except when a valid agent API key is presented (an authenticated non-admin)
+ * which is 403.
  */
 export async function requireAdmin(
   this: FastifyInstance,
   request: FastifyRequest,
   _reply: FastifyReply,
 ): Promise<void> {
-  if (isAdminSession(request)) {
+  const session = await liveAdminSession(this.appDeps, request);
+  if (session) {
     request.isAdmin = true;
+    request.adminSessionId = session.id;
     return;
   }
   const raw = apiKeyOf(request);
   if (raw) {
-    try {
-      await authenticateApiKey(this.appDeps.db, raw);
-    } catch (error) {
-      if (error instanceof ApiError) throw error;
-      throw error;
-    }
+    await authenticateApiKey(this.appDeps.db, raw);
     throw new ApiError('forbidden', 403, 'Admin session required for this operation.');
   }
   throw new ApiError('unauthenticated', 401, 'Admin session required.');
@@ -111,6 +134,7 @@ export async function requireAdmin(
 
 interface FixedWindow {
   count: number;
+  /** Window end in epoch milliseconds (internal only; headers expose seconds). */
   reset: number;
 }
 
@@ -125,20 +149,47 @@ export class RateLimiter {
     this.windowMs = windowMs;
   }
 
+  /** Number of events counted in the current window (0 once it has expired). */
+  count(key: string): number {
+    const current = this.windows.get(key);
+    if (!current || current.reset <= Date.now()) return 0;
+    return current.count;
+  }
+
+  isBlocked(key: string): boolean {
+    return this.count(key) >= this.limit;
+  }
+
+  reset(key: string): void {
+    this.windows.delete(key);
+  }
+
+  snapshot(key: string): { limit: number; remaining: number; reset: number } {
+    const now = Date.now();
+    const current = this.windows.get(key);
+    const resetMs =
+      current && current.reset > now ? current.reset : now + this.windowMs;
+    return {
+      limit: this.limit,
+      remaining: Math.max(0, this.limit - this.count(key)),
+      reset: Math.ceil(resetMs / 1000),
+    };
+  }
+
   consume(key: string): { allowed: boolean; limit: number; remaining: number; reset: number } {
     const now = Date.now();
     const current = this.windows.get(key);
     const entry =
       current && current.reset > now
         ? current
-        : { count: 0, reset: Math.ceil((now + this.windowMs) / 1000) };
+        : { count: 0, reset: now + this.windowMs };
     entry.count += 1;
     this.windows.set(key, entry);
     return {
       allowed: entry.count <= this.limit,
       limit: this.limit,
       remaining: Math.max(0, this.limit - entry.count),
-      reset: entry.reset,
+      reset: Math.ceil(entry.reset / 1000),
     };
   }
 }
@@ -167,7 +218,13 @@ interface CreateKeyBody {
   source_agent: string;
 }
 
+function loginLimitKey(request: FastifyRequest): string {
+  return `login:${request.ip}`;
+}
+
 export function registerAuthRoutes(app: FastifyInstance, deps: AppDeps): void {
+  const cookieName = adminCookieName(deps.config.isProduction);
+
   app.post<{ Body: LoginBody }>(
     '/api/v1/auth/login',
     {
@@ -181,25 +238,64 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AppDeps): void {
       },
     },
     async (request, reply) => {
+      const limitKey = loginLimitKey(request);
+
+      // SECURITY H2: five failures per IP per 15 minutes; the next attempt is 429
+      // even if it carries the correct password. A success resets the counter.
+      if (deps.loginLimiter.isBlocked(limitKey)) {
+        applyRateLimitHeaders(reply, deps.loginLimiter.snapshot(limitKey));
+        throw new ApiError(
+          'rate_limited',
+          429,
+          'Too many failed login attempts. Try again in 15 minutes.',
+        );
+      }
+
       const expected = deps.config.adminPassword;
       const given = request.body.password;
       if (!expected || !safeEqual(sha256Hex(given), sha256Hex(expected))) {
+        applyRateLimitHeaders(reply, deps.loginLimiter.consume(limitKey));
         throw new ApiError('unauthenticated', 401, 'Invalid admin password.');
       }
-      reply.setCookie(ADMIN_COOKIE, 'admin', {
+
+      deps.loginLimiter.reset(limitKey);
+      const sessionId = randomBytes(16).toString('hex');
+      await deps.db.query(
+        `INSERT INTO admin_session (id, expires_at, ip_hash)
+         VALUES ($1, now() + ($2 || ' seconds')::interval, $3)`,
+        [sessionId, String(ADMIN_SESSION_TTL_SECONDS), sha256Hex(request.ip)],
+      );
+
+      reply.setCookie(cookieName, sessionId, {
         signed: true,
         httpOnly: true,
         sameSite: 'lax',
         path: '/',
-        maxAge: 24 * 60 * 60,
-        secure: false,
+        maxAge: ADMIN_SESSION_TTL_SECONDS,
+        secure: deps.config.isProduction,
       });
       return reply.send({ ok: true });
     },
   );
 
-  app.post('/api/v1/auth/logout', async (_request, reply) => {
-    reply.clearCookie(ADMIN_COOKIE, { path: '/' });
+  app.post('/api/v1/auth/logout', async (request, reply) => {
+    const signed = request.cookies?.[cookieName];
+    if (signed) {
+      const result = request.unsignCookie(signed);
+      if (result.valid === true && result.value) {
+        await deps.db.query(
+          `UPDATE admin_session SET revoked_at = now()
+            WHERE id = $1 AND revoked_at IS NULL`,
+          [result.value],
+        );
+      }
+    }
+    reply.clearCookie(cookieName, {
+      path: '/',
+      secure: deps.config.isProduction,
+      httpOnly: true,
+      sameSite: 'lax',
+    });
     return reply.send({ ok: true });
   });
 

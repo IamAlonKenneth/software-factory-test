@@ -1,13 +1,62 @@
 #!/usr/bin/env bash
 # Local dev entrypoint: verifies Postgres, migrates, seeds an empty database, then
 # starts the API (3000) and the Vite dev server (5173, proxying /api -> 3000).
+#
+# SECURITY H2 / ADR 0003 D3: the app refuses shipped default credentials. This
+# script keeps onboarding usable by generating a real SESSION_SECRET, but it will
+# not invent an admin password — the operator must set one.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+DEFAULT_PASSWORD='admin-dev-password'
+DEFAULT_SECRET='dev-only-session-secret-change-me-please'
 
 if [ ! -f .env ]; then
   cp .env.example .env
   echo "Created .env from .env.example"
 fi
+
+env_value() {
+  # Prints the last value for KEY in .env (empty when absent).
+  awk -F= -v key="$1" '$1 == key { sub(/^[^=]*=/, ""); value = $0 } END { print value }' .env
+}
+
+set_env_value() {
+  # Replaces (or appends) KEY=VALUE without printing the value.
+  local key="$1" value="$2" tmp
+  tmp="$(mktemp)"
+  awk -F= -v key="$key" -v value="$value" '
+    $1 == key { print key "=" value; found = 1; next }
+    { print }
+    END { if (!found) print key "=" value }
+  ' .env >"$tmp"
+  mv "$tmp" .env
+}
+
+CURRENT_SECRET="$(env_value SESSION_SECRET)"
+if [ -z "$CURRENT_SECRET" ] || [ "$CURRENT_SECRET" = "$DEFAULT_SECRET" ] || [ "${#CURRENT_SECRET}" -lt 12 ]; then
+  if command -v openssl >/dev/null 2>&1; then
+    NEW_SECRET="$(openssl rand -base64 48 | tr -d '\n')"
+  else
+    NEW_SECRET="$(node -p "require('crypto').randomBytes(48).toString('base64')")"
+  fi
+  set_env_value SESSION_SECRET "$NEW_SECRET"
+  echo "Generated a random SESSION_SECRET in .env (dev only)."
+fi
+
+CURRENT_PASSWORD="$(env_value ADMIN_PASSWORD)"
+if [ -z "$CURRENT_PASSWORD" ] || [ "$CURRENT_PASSWORD" = "$DEFAULT_PASSWORD" ] || [ "${#CURRENT_PASSWORD}" -lt 12 ]; then
+  cat >&2 <<'EOF'
+ADMIN_PASSWORD in .env is missing, shorter than 12 characters, or still the
+value shipped in .env.example. The API refuses to start with default credentials.
+
+Set a unique password, then re-run `pnpm dev`:
+
+  ADMIN_PASSWORD='choose-a-unique-password'
+EOF
+  exit 1
+fi
+
 set -a
 # shellcheck disable=SC1091
 . ./.env

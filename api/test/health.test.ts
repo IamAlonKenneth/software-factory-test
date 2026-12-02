@@ -32,4 +32,13 @@ describe('health endpoints', () => {
     const response = await ctx.app.inject({ method: 'GET', url: '/api/v1/health' });
     expect(response.headers['x-request-id']).toMatch(/^req_/);
   });
+
+  it('carries the security headers from @fastify/helmet (M3)', async () => {
+    const response = await ctx.app.inject({ method: 'GET', url: '/api/v1/health' });
+    expect(response.headers['x-content-type-options']).toBe('nosniff');
+    expect(response.headers['referrer-policy']).toBe('no-referrer');
+    expect(response.headers['x-frame-options']).toBe('DENY');
+    // HSTS is production-only, so the test config must not send it.
+    expect(response.headers['strict-transport-security']).toBeUndefined();
+  });
 });
