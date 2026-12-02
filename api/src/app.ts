@@ -156,19 +156,6 @@ function hasValidation(error: FastifyError): boolean {
 
 export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   const config = options.config ?? loadConfig();
-  const ownsDb = options.db === undefined;
-  const db = options.db ?? createDb();
-  const storage =
-    options.storage ??
-    createStorage(config.storageDriver, config.storageDir, config.publicBaseUrl);
-  const deps: AppDeps = {
-    db,
-    storage,
-    config,
-    limiter: new RateLimiter(),
-    loginLimiter: new RateLimiter(5, 15 * 60_000),
-  };
-
   const serverOptions: FastifyServerOptions = {
     logger: options.logger === true ? { level: config.logLevel } : false,
     bodyLimit: 1024 * 1024,
@@ -181,6 +168,21 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     },
   };
   const app = Fastify(serverOptions);
+
+  const ownsDb = options.db === undefined;
+  // BUG-7: hand the pool the Fastify logger so a lost backend is visible on the
+  // structured log instead of crashing the process.
+  const db = options.db ?? createDb(undefined, app.log);
+  const storage =
+    options.storage ??
+    createStorage(config.storageDriver, config.storageDir, config.publicBaseUrl);
+  const deps: AppDeps = {
+    db,
+    storage,
+    config,
+    limiter: new RateLimiter(),
+    loginLimiter: new RateLimiter(5, 15 * 60_000),
+  };
 
   app.decorate('appDeps', deps);
   app.register(cookie, { secret: config.sessionSecret });

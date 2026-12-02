@@ -218,6 +218,19 @@ interface CreateKeyBody {
   source_agent: string;
 }
 
+interface KeyListItem {
+  id: string;
+  source_agent: string;
+  key_prefix: string;
+  status: 'active' | 'revoked';
+  created_at: Date;
+  last_used_at: Date | null;
+}
+
+/** Postgres UUID literal guard: an id that cannot exist is a 404, never a 500. */
+const UUID_LITERAL =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function loginLimitKey(request: FastifyRequest): string {
   return `login:${request.ip}`;
 }
@@ -299,6 +312,16 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AppDeps): void {
     return reply.send({ ok: true });
   });
 
+  // M5: list keys for the admin UI. Never returns key_hash or the raw key.
+  app.get('/api/v1/keys', { preHandler: requireAdmin }, async (_request, reply) => {
+    const { rows } = await deps.db.query<KeyListItem>(
+      `SELECT id, source_agent, key_prefix, status, created_at, last_used_at
+         FROM api_key
+        ORDER BY created_at DESC, id DESC`,
+    );
+    return reply.send({ data: rows });
+  });
+
   // Mint an additional agent key. Raw key is returned exactly once.
   app.post<{ Body: CreateKeyBody }>(
     '/api/v1/keys',
@@ -337,6 +360,48 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AppDeps): void {
         scopes: row.scopes,
         status: row.status,
       });
+    },
+  );
+
+  // M5: revoke a key. Admin-session only; idempotent, so a retried revoke still
+  // returns 204 and does not append a second audit row.
+  app.delete<{ Params: { id: string } }>(
+    '/api/v1/keys/:id',
+    { preHandler: requireAdmin },
+    async (request, reply) => {
+      const { id } = request.params;
+      if (!UUID_LITERAL.test(id)) {
+        throw new ApiError('not_found', 404, `No API key with id '${id}'.`);
+      }
+
+      const revoked = await deps.db.query<{
+        id: string;
+        source_agent: string;
+        key_prefix: string;
+      }>(
+        `UPDATE api_key
+            SET status = 'revoked', revoked_at = COALESCE(revoked_at, now())
+          WHERE id = $1::uuid AND status = 'active'
+          RETURNING id, source_agent, key_prefix`,
+        [id],
+      );
+
+      if ((revoked.rowCount ?? 0) === 0) {
+        const existing = await deps.db.query('SELECT 1 FROM api_key WHERE id = $1::uuid', [id]);
+        if ((existing.rowCount ?? 0) === 0) {
+          throw new ApiError('not_found', 404, `No API key with id '${id}'.`);
+        }
+        // Already revoked: idempotent success.
+        return reply.status(204).send();
+      }
+
+      const row = revoked.rows[0]!;
+      await deps.db.query(
+        `INSERT INTO audit_log (actor, action, target, detail)
+         VALUES ('admin', 'api_key.revoked', $1, $2::jsonb)`,
+        [row.key_prefix, JSON.stringify({ id: row.id, source_agent: row.source_agent })],
+      );
+      return reply.status(204).send();
     },
   );
 }

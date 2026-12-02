@@ -27,10 +27,36 @@ export interface Db {
   close(): Promise<void>;
 }
 
+/** Minimal logger surface; Fastify's `app.log` satisfies it. */
+export interface DbLogger {
+  warn(obj: Record<string, unknown>, msg?: string): void;
+}
+
+// Contexts without a Fastify logger (scripts, direct pool use) still must not
+// swallow a lost backend, so log the event to the console as a fallback.
+const fallbackLogger: DbLogger = {
+  warn(obj, msg) {
+    console.warn(msg ?? 'database pool client error', obj);
+  },
+};
+
 export function createDb(
   connectionString: string = process.env.DATABASE_URL ?? DEFAULT_DATABASE_URL,
+  logger: DbLogger = fallbackLogger,
 ): Db {
   const pool = new Pool({ connectionString, max: 10 });
+
+  // BUG-7: an *idle* pool client whose backend goes away (Postgres restart,
+  // `pg_terminate_backend`, admin shutdown) emits 'error'. With no listener Node
+  // treats that as an unhandled 'error' event and exits the process. Log it and
+  // let pg-pool discard the dead client; its next acquire opens a fresh one.
+  pool.on('error', (error) => {
+    logger.warn(
+      { err: error },
+      'database pool client error; dead connection discarded, reconnecting on next query',
+    );
+  });
+
   return {
     pool,
     query<T extends QueryResultRow = QueryResultRow>(
