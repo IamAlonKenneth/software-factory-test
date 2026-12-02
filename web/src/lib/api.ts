@@ -199,7 +199,14 @@ export function listTemplates(state: GalleryState, signal?: AbortSignal): Promis
   if (state.category) params.set('category', state.category);
   for (const tag of state.tags) params.append('tag', tag);
   for (const agent of state.sourceAgents) params.append('source_agent', agent);
-  if (state.status !== 'all') params.set('status', state.status);
+  // D1: the default view is active + draft (archived hidden). Repeated `status`
+  // params are what the API accepts; `open` is the SPA-only union sentinel.
+  if (state.status === 'open') {
+    params.append('status', 'active');
+    params.append('status', 'draft');
+  } else {
+    params.set('status', state.status);
+  }
   if (state.sort !== 'updated_at') params.set('sort', state.sort);
   if (state.page > 1) params.set('page', String(state.page));
   if (state.size !== 24) params.set('size', String(state.size));
@@ -254,8 +261,45 @@ export async function logout(): Promise<void> {
   await request<{ ok: boolean }>('/auth/logout', { method: 'POST' });
 }
 
-export function getHealth(signal?: AbortSignal): Promise<HealthResponse> {
-  return request<HealthResponse>('/health', { signal });
+/**
+ * Readiness returns 503 with a full body when a dependency is down; that body is
+ * the answer, not a failure (QA BUG-4). Only a transport/parse failure means the
+ * API itself is unreachable.
+ */
+export async function getHealth(signal?: AbortSignal): Promise<HealthResponse> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}/health`, { credentials: 'include', signal });
+  } catch (error) {
+    if ((error as Error).name === 'AbortError') throw error;
+    throw new ApiClientError('The server did not respond.', { code: 'network_error' });
+  }
+
+  const text = await response.text();
+  let body: unknown = null;
+  if (text.length > 0) {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = null;
+    }
+  }
+
+  if (response.status === 503 && body !== null && typeof body === 'object' && 'checks' in body) {
+    return body as HealthResponse;
+  }
+
+  if (!response.ok) {
+    const envelope = (body ?? {}) as ErrorEnvelopeBody;
+    throw new ApiClientError(envelope.error?.message ?? `Request failed (${response.status}).`, {
+      code: envelope.error?.code ?? 'internal',
+      status: response.status,
+      requestId: envelope.error?.request_id ?? response.headers.get('x-request-id'),
+      details: envelope.error?.details,
+    });
+  }
+
+  return body as HealthResponse;
 }
 
 /** Client-side admin marker. The session cookie is HttpOnly, so the SPA cannot

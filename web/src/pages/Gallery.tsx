@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useSearchParams, useNavigate } from 'react-router-dom';
 import { ApiClientError, listTemplates, type ListResponse } from '../lib/api';
 import { copyText } from '../lib/format';
 import {
   activeFilterCount,
+  DEFAULT_STATUS,
   parseGalleryState,
   serializeGalleryState,
   type GalleryState,
@@ -27,6 +28,7 @@ const INGEST_EXAMPLE = `curl -X POST http://127.0.0.1:3000/api/v1/templates \\
 
 export function Gallery(): JSX.Element {
   const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
   const toast = useToast();
   const state = useMemo(() => parseGalleryState(searchParams), [searchParams]);
   const stateKey = serializeGalleryState(state).toString();
@@ -48,7 +50,7 @@ export function Gallery(): JSX.Element {
         q: '',
         category: '',
         tags: [],
-        status: 'all',
+        status: DEFAULT_STATUS,
         sourceAgents: [],
         sort: 'name',
         page: 1,
@@ -140,7 +142,7 @@ export function Gallery(): JSX.Element {
     total === 0
       ? state.status === 'archived' && !hasQuery && filters === 1
         ? 'archived'
-        : !hasQuery && filters === 0 && state.status === 'active'
+        : !hasQuery && filters === 0 && state.status === DEFAULT_STATUS
           ? 'library'
           : 'filtered'
       : null;
@@ -208,9 +210,10 @@ export function Gallery(): JSX.Element {
             query={state.q}
             filterCount={filters}
             onCopyIngest={() => void copyIngest()}
+            onHealth={() => navigate('/health')}
             onClearSearch={() => update({ ...state, q: '', page: 1 }, true)}
             onClearFilters={() =>
-              update({ ...state, category: '', tags: [], sourceAgents: [], status: 'active', page: 1 })
+              update({ ...state, category: '', tags: [], sourceAgents: [], status: DEFAULT_STATUS, page: 1 })
             }
           />
         ) : (

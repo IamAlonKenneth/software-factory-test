@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import { getHealth, type HealthResponse } from '../lib/api';
 import { formatDateTime } from '../lib/format';
-import { ErrorState } from '../components/ErrorState';
 
 export function Health(): JSX.Element {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [checkedAt, setCheckedAt] = useState<string | null>(null);
-  const [error, setError] = useState(false);
+  // QA BUG-4: only a transport failure means the API itself is unavailable. A 503
+  // readiness body is a precise answer and is rendered field by field below.
+  const [requestFailed, setRequestFailed] = useState(false);
   const [loading, setLoading] = useState(true);
 
   const check = useCallback(async (active: () => boolean) => {
@@ -15,10 +16,10 @@ export function Health(): JSX.Element {
       if (!active()) return;
       setHealth(response);
       setCheckedAt(new Date().toISOString());
-      setError(false);
+      setRequestFailed(false);
     } catch {
       if (!active()) return;
-      setError(true);
+      setRequestFailed(true);
     } finally {
       if (active()) setLoading(false);
     }
@@ -42,9 +43,15 @@ export function Health(): JSX.Element {
     };
   }, [check]);
 
-  const degraded = error || health?.status === 'unavailable';
-  const databaseOk = !error && health?.checks.database === 'ok';
-  const storageOk = !error && health?.checks.object_storage === 'ok';
+  const serviceDegraded = health?.status === 'unavailable';
+  const degraded = requestFailed || serviceDegraded;
+  const databaseOk = health?.checks.database === 'ok';
+  const storageOk = health?.checks.object_storage === 'ok';
+
+  function dependencyLabel(ok: boolean, known: boolean): string {
+    if (!known) return 'Unknown';
+    return ok ? 'Connected' : 'Degraded';
+  }
 
   if (loading) {
     return (
@@ -71,9 +78,9 @@ export function Health(): JSX.Element {
 
       {degraded ? (
         <div className="degraded-banner" role="alert">
-          <strong>{error ? 'Health check failed' : 'Service degraded'}</strong>
+          <strong>{requestFailed ? 'Health check failed' : 'Service degraded'}</strong>
           <span>
-            {error
+            {requestFailed
               ? "The API didn't respond. Last known state is shown below."
               : 'One or more dependencies are unavailable. Publishes may be delayed.'}
           </span>
@@ -90,28 +97,26 @@ export function Health(): JSX.Element {
       <section className="health-grid" aria-label="Service status">
         <article className="card health-card">
           <h2>API</h2>
-          <p className={`health-state ${error ? 'is-down' : 'is-up'}`}>
-            {error ? 'Unavailable' : 'Operational'}
+          <p className={`health-state ${requestFailed ? 'is-down' : 'is-up'}`}>
+            {requestFailed ? 'Unavailable' : 'Operational'}
           </p>
           <p className="health-detail">Version {health?.version ?? '—'}</p>
         </article>
         <article className="card health-card">
           <h2>Database</h2>
           <p className={`health-state ${databaseOk ? 'is-up' : 'is-down'}`}>
-            {databaseOk ? 'Connected' : 'Degraded'}
+            {dependencyLabel(databaseOk, health !== null)}
           </p>
           <p className="health-detail">Postgres · read/write</p>
         </article>
         <article className="card health-card">
           <h2>Object storage</h2>
           <p className={`health-state ${storageOk ? 'is-up' : 'is-down'}`}>
-            {storageOk ? 'Connected' : 'Degraded'}
+            {dependencyLabel(storageOk, health !== null)}
           </p>
           <p className="health-detail">Stores template HTML and assets</p>
         </article>
       </section>
-
-      {error ? <ErrorState inline title="Health check failed" body="Retrying every 15 seconds." /> : null}
 
       <section className="card health-note" aria-labelledby="ingest-heading">
         <h2 id="ingest-heading">Ingest events</h2>

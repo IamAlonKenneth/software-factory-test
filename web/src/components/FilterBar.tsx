@@ -10,10 +10,10 @@ interface FilterBarProps {
 }
 
 const STATUS_OPTIONS: Array<{ value: StatusOption; label: string }> = [
+  { value: 'open', label: 'All active + draft' },
   { value: 'active', label: 'Active' },
   { value: 'draft', label: 'Draft' },
   { value: 'archived', label: 'Archived' },
-  { value: 'all', label: 'All' },
 ];
 
 const SORT_OPTIONS: Array<{ value: SortOption; label: string }> = [

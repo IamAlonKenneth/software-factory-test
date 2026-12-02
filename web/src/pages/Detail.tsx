@@ -253,9 +253,11 @@ export function Detail(): JSX.Element {
             title="That template doesn't exist"
             body="The slug may be mistyped, or the template was never published."
             requestId={error.requestId}
-            onRetry={() => setRetryToken((value) => value + 1)}
           />
           <p className="center-actions">
+            <Link className="button button-primary" to="/t">
+              Search templates
+            </Link>
             <Link className="button button-secondary" to="/">
               Go to gallery
             </Link>

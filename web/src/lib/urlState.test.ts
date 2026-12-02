@@ -53,9 +53,18 @@ describe('urlState', () => {
   it('falls back to defaults for malformed sort/status and clamps size', () => {
     const state = parseGalleryState('?sort=popular&status=pending&size=500&page=0');
     expect(state.sort).toBe('updated_at');
-    expect(state.status).toBe('active');
+    expect(state.status).toBe('open');
     expect(state.size).toBe(100);
     expect(state.page).toBe(1);
+  });
+
+  it('defaults to the active + draft union and treats legacy ?status=all as that union', () => {
+    expect(defaultGalleryState().status).toBe('open');
+    expect(parseGalleryState('?status=all').status).toBe('open');
+    expect(serializeGalleryState({ ...defaultGalleryState(), status: 'archived' }).get('status')).toBe(
+      'archived',
+    );
+    expect(serializeGalleryState(defaultGalleryState()).get('status')).toBeNull();
   });
 
   it('counts non-default constraints without counting search', () => {

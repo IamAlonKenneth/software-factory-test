@@ -5,7 +5,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { Detail } from './Detail';
 import { ToastProvider } from '../components/Toast';
 import { AdminProvider } from '../lib/adminContext';
-import { detail, jsonResponse, versionsResponse } from '../test/fixtures';
+import { detail, errorResponse, jsonResponse, versionsResponse } from '../test/fixtures';
 
 function mockApi(): ReturnType<typeof vi.fn> {
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
@@ -83,5 +83,17 @@ describe('Detail', () => {
 
     expect(await screen.findByText(/This is not the current version/)).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Back to latest' })).toBeInTheDocument();
+  });
+
+  it('offers "Search templates" on a missing template instead of retrying the same slug (BUG-6)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => errorResponse(404, 'not_found', 'No template with slug nope.')),
+    );
+    renderDetail('/t/nope/preview');
+
+    expect(await screen.findByRole('heading', { name: "That template doesn't exist" })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Search templates' })).toHaveAttribute('href', '/t');
+    expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
   });
 });

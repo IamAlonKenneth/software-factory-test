@@ -5,10 +5,10 @@
 
 export const DEFAULT_SORT = 'updated_at';
 export const DEFAULT_SIZE = 24;
-export const DEFAULT_STATUS = 'active';
+export const DEFAULT_STATUS = 'open';
 
 export type SortOption = 'updated_at' | 'created_at' | 'name';
-export type StatusOption = 'active' | 'draft' | 'archived' | 'all';
+export type StatusOption = 'open' | 'active' | 'draft' | 'archived';
 
 export interface GalleryState {
   q: string;
@@ -39,7 +39,7 @@ function parseSort(value: string | null): SortOption {
 }
 
 function parseStatus(value: string | null): StatusOption {
-  return value === 'draft' || value === 'archived' || value === 'all'
+  return value === 'active' || value === 'draft' || value === 'archived'
     ? value
     : DEFAULT_STATUS;
 }
@@ -84,7 +84,7 @@ export function serializeGalleryState(state: GalleryState): URLSearchParams {
   if (state.category) params.set('category', state.category);
   for (const tag of uniqueSorted(state.tags)) params.append('tag', tag);
   for (const agent of uniqueSorted(state.sourceAgents)) params.append('source_agent', agent);
-  if (state.status !== DEFAULT_STATUS && state.status !== 'all') params.set('status', state.status);
+  if (state.status !== DEFAULT_STATUS) params.set('status', state.status);
   if (state.sort !== DEFAULT_SORT) params.set('sort', state.sort);
   if (state.page > 1) params.set('page', String(state.page));
   if (state.size !== DEFAULT_SIZE) params.set('size', String(state.size));
