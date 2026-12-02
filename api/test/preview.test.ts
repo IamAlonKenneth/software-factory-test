@@ -95,6 +95,36 @@ describe('sanitizePreviewHtml — §8.1 policy', () => {
     expect(clean).toContain('src="data:image/png;base64,iVBORw0KGgo="');
   });
 
+  it('blocks entity-encoded remote images (SEC-20)', () => {
+    const payloads = [
+      '<img src="&#104;ttp://127.0.0.1:8899/reg-entity.png">',
+      '<img src="http&#58;//127.0.0.1:8899/reg-colon.png">',
+      '<img src="&#x68;ttp&#x3a;//127.0.0.1:8899/hex.png">',
+      '<img src="http://127.0.0.1:8899/tab.png&#x20;">',
+      '<img src="&#104;ttps://evil.example/e.png">',
+    ];
+    for (const payload of payloads) {
+      const clean = sanitizePreviewHtml(payload);
+      expect(clean, payload).toContain('data-blocked-src');
+      expect(clean, payload).toMatch(/class="blocked-image"/);
+      expect(clean, payload).not.toMatch(/<img/i);
+      expect(clean, payload).not.toMatch(/<img[^>]*\ssrc\s*=/i);
+    }
+  });
+
+  it('blocks protocol-relative and backslash-obfuscated remote images (SEC-20)', () => {
+    const payloads = [
+      '<img src="//127.0.0.1:8899/pr.png">',
+      '<img src="http:\\\\127.0.0.1:8899\\bs.png">',
+      '<img src="ht\ntp://127.0.0.1:8899/nl.png">',
+    ];
+    for (const payload of payloads) {
+      const clean = sanitizePreviewHtml(payload);
+      expect(clean, payload).toContain('data-blocked-src');
+      expect(clean, payload).not.toMatch(/<img[^>]*\ssrc\s*=/i);
+    }
+  });
+
   it('leaves no http(s) URL in an attribute the browser would fetch', () => {
     const clean = sanitizePreviewHtml(HOSTILE);
     expect(clean).not.toMatch(/\s(?:src|href|poster|action|data)\s*=\s*["'][^"']*(?:https?:)?\/\//i);

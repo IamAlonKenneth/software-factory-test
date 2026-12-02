@@ -81,6 +81,19 @@ const CSP =
 const REMOTE_SRC = /^(?:https?:)?\/\//i;
 
 /**
+ * Browsers drop tabs, newlines and other C0 controls when parsing a URL and
+ * treat `\` as `/` for http(s), so `ht\ntp:` and `http:\\host` still fetch.
+ * Normalize those away before deciding whether a src is remote (SEC-20).
+ */
+function normalizedSrc(src: string): string {
+  return src.replace(/[\u0000-\u0020]/g, '').replace(/\\/g, '/');
+}
+
+function isRemoteSrc(src: string): boolean {
+  return REMOTE_SRC.test(normalizedSrc(src));
+}
+
+/**
  * Neutralizes CSS exfiltration vectors in an inline `style=` attribute while
  * keeping layout declarations. `@import` matches with or without whitespace
  * (`@import"…"` is the bypass SECURITY H3 reported). `url(...)` is removed
@@ -94,30 +107,25 @@ export function cleanCss(css: string): string {
     .replace(/url\([^)]*\)/gi, 'none');
 }
 
-function escapeAttribute(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/"/g, '&quot;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-}
-
 /**
- * Replaces every `<img>` with an http(s) (or protocol-relative) `src` with an
- * inert placeholder block. The original URL is kept only in `data-blocked-src`
- * so an operator can diagnose the template; nothing the browser would fetch
+ * Replaces every `<img>` whose `src` is http(s) or protocol-relative with an
+ * inert placeholder block. Running inside `transformTags` means the value has
+ * already been entity-decoded by the parser, so `&#104;ttp://…` and
+ * `http&#58;//…` are recognised too (SEC-20). The original URL is kept only in
+ * `data-blocked-src` for diagnostics; nothing the browser would fetch
  * survives. data: URIs are left for the sanitizer to keep.
  */
-function blockRemoteImages(html: string): string {
-  return html.replace(/<img\b[^>]*>/gi, (tag) => {
-    const match = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(tag);
-    const src = (match?.[1] ?? match?.[2] ?? match?.[3] ?? '').trim();
-    if (!REMOTE_SRC.test(src)) return tag;
-    return (
-      `<div data-blocked-src="${escapeAttribute(src)}" class="blocked-image">` +
-      'Image blocked in preview</div>'
-    );
-  });
+function blockRemoteImageTag(
+  tagName: string,
+  attribs: Record<string, string>,
+): { tagName: string; attribs: Record<string, string>; text?: string } {
+  const src = typeof attribs.src === 'string' ? attribs.src.trim() : '';
+  if (!isRemoteSrc(src)) return { tagName, attribs };
+  return {
+    tagName: 'div',
+    attribs: { 'data-blocked-src': src, class: 'blocked-image' },
+    text: 'Image blocked in preview',
+  };
 }
 
 function transformInlineStyle(
@@ -155,17 +163,22 @@ export function sanitizePreviewHtml(dirty: string): string {
   // <style> is not in the allowlist, so sanitize-html discards the element and its
   // text contents along with every other disallowed tag.
   const preCleaned = dirty.replace(/<noscript[\s\S]*?<\/noscript>/gi, '');
-  const withPlaceholders = blockRemoteImages(preCleaned);
 
-  const clean = sanitizeHtml(withPlaceholders, {
+  const clean = sanitizeHtml(preCleaned, {
     allowedTags: ALLOWED_TAGS,
     allowedAttributes: ALLOWED_ATTRIBUTES,
     allowedSchemes: ['http', 'https', 'mailto'],
-    allowedSchemesByTag: { img: ['http', 'https', 'data'] },
+    // Defence in depth (SEC-20): the CSP only permits data: images, so the
+    // sanitizer now enforces the same rule. Anything that somehow escapes the
+    // placeholder rewrite above loses its src instead of keeping a fetchable
+    // remote URL. Entity-encoded schemes are decoded before this check.
+    allowedSchemesByTag: { img: ['data'] },
     allowProtocolRelative: false,
     disallowedTagsMode: 'discard',
     transformTags: {
       '*': transformInlineStyle,
+      // Sees the entity-decoded src, unlike a pre-pass over the raw string.
+      img: blockRemoteImageTag,
     },
   });
   return injectCsp(clean);
