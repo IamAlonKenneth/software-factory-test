@@ -2,12 +2,16 @@ import sanitizeHtml from 'sanitize-html';
 
 // §8.1 sanitization policy. Deliberately default-deny: only the listed tags and
 // attributes survive. Email HTML is table + inline-style heavy, so those are kept.
+//
+// `<style>` is intentionally NOT in this list (SECURITY H3 / ADR 0003 D2): a CSS
+// parser is the only sound way to make stylesheets safe, and a regex is not one.
+// The element is discarded with its contents; inline `style=` attributes remain
+// supported and are cleaned by cleanCss().
 const ALLOWED_TAGS = [
   'html',
   'head',
   'body',
   'title',
-  'style',
   'table',
   'thead',
   'tbody',
@@ -64,26 +68,59 @@ const ALLOWED_ATTRIBUTES: sanitizeHtml.IOptions['allowedAttributes'] = {
   ],
   a: ['href', 'name', 'target', 'rel'],
   img: ['src', 'alt', 'width', 'height', 'border'],
+  // Emitted by sanitizePreviewHtml() when a remote image is replaced.
+  div: ['data-blocked-src'],
 };
 
+// Remote images are never loaded in the preview (ADR 0003 D2); only data: URIs
+// can render without a network request from the viewer's browser.
 const CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; img-src https: http: data:; " +
-  "font-src https:; base-uri 'none'; form-action 'none'";
+  "default-src 'none'; style-src 'unsafe-inline'; img-src data:; " +
+  "base-uri 'none'; form-action 'none'";
+
+const REMOTE_SRC = /^(?:https?:)?\/\//i;
 
 /**
- * Neutralizes CSS exfiltration vectors while keeping layout declarations.
- * `url(...)` references and `@import` are removed because the image proxy (§8.3)
- * is not implemented locally; this is recorded as a deviation in the report.
+ * Neutralizes CSS exfiltration vectors in an inline `style=` attribute while
+ * keeping layout declarations. `@import` matches with or without whitespace
+ * (`@import"…"` is the bypass SECURITY H3 reported). `url(...)` is removed
+ * because the image proxy (§8.3) is not implemented locally.
  */
 export function cleanCss(css: string): string {
   return css
-    .replace(/@import\s+[^;]+;?/gi, '')
+    .replace(/@import[^;]*(?:;|$)/gi, '')
     .replace(/expression\s*\(/gi, 'none(')
     .replace(/url\(\s*(['"]?)(?:javascript|vbscript|data)\s*:[^)]*\)/gi, 'none')
     .replace(/url\([^)]*\)/gi, 'none');
 }
 
-function transformStyleTag(
+function escapeAttribute(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+/**
+ * Replaces every `<img>` with an http(s) (or protocol-relative) `src` with an
+ * inert placeholder block. The original URL is kept only in `data-blocked-src`
+ * so an operator can diagnose the template; nothing the browser would fetch
+ * survives. data: URIs are left for the sanitizer to keep.
+ */
+function blockRemoteImages(html: string): string {
+  return html.replace(/<img\b[^>]*>/gi, (tag) => {
+    const match = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(tag);
+    const src = (match?.[1] ?? match?.[2] ?? match?.[3] ?? '').trim();
+    if (!REMOTE_SRC.test(src)) return tag;
+    return (
+      `<div data-blocked-src="${escapeAttribute(src)}" class="blocked-image">` +
+      'Image blocked in preview</div>'
+    );
+  });
+}
+
+function transformInlineStyle(
   tagName: string,
   attribs: Record<string, string>,
 ): { tagName: string; attribs: Record<string, string> } {
@@ -93,35 +130,42 @@ function transformStyleTag(
   return { tagName, attribs };
 }
 
+const CSP_META =
+  /<meta\b[^>]*\bhttp-equiv\s*=\s*(?:"content-security-policy"|'content-security-policy'|content-security-policy)[^>]*>/gi;
+
+/**
+ * Always emits exactly one CSP <meta> inside <head> (SECURITY H1). Template
+ * content must never be able to influence whether the policy is applied, so the
+ * only thing input can do is have an existing CSP meta replaced.
+ */
 function injectCsp(html: string): string {
-  if (/content-security-policy/i.test(html)) return html;
   const meta = `<meta http-equiv="Content-Security-Policy" content="${CSP}">`;
-  if (/<head[^>]*>/i.test(html)) {
-    return html.replace(/<head[^>]*>/i, (head) => `${head}${meta}`);
+  const withoutExisting = html.replace(CSP_META, '');
+  if (/<head[^>]*>/i.test(withoutExisting)) {
+    return withoutExisting.replace(/<head[^>]*>/i, (head) => `${head}${meta}`);
   }
-  return `${meta}${html}`;
+  if (/<html[^>]*>/i.test(withoutExisting)) {
+    return withoutExisting.replace(/<html[^>]*>/i, (htmlTag) => `${htmlTag}<head>${meta}</head>`);
+  }
+  return `<head>${meta}</head>${withoutExisting}`;
 }
 
 export function sanitizePreviewHtml(dirty: string): string {
-  // Pre-pass: <style> contents and <noscript> blocks are handled before the
-  // allowlist walk, because sanitize-html treats both as special text containers.
-  const preCleaned = dirty
-    .replace(/<noscript[\s\S]*?<\/noscript>/gi, '')
-    .replace(
-      /(<style[^>]*>)([\s\S]*?)(<\/style>)/gi,
-      (_whole, open: string, css: string, close: string) => `${open}${cleanCss(css)}${close}`,
-    );
+  // <noscript> content is a known sanitizer breakout vector and is dropped whole.
+  // <style> is not in the allowlist, so sanitize-html discards the element and its
+  // text contents along with every other disallowed tag.
+  const preCleaned = dirty.replace(/<noscript[\s\S]*?<\/noscript>/gi, '');
+  const withPlaceholders = blockRemoteImages(preCleaned);
 
-  const clean = sanitizeHtml(preCleaned, {
+  const clean = sanitizeHtml(withPlaceholders, {
     allowedTags: ALLOWED_TAGS,
     allowedAttributes: ALLOWED_ATTRIBUTES,
     allowedSchemes: ['http', 'https', 'mailto'],
-    allowedSchemesByTag: { img: ['http', 'https'] },
+    allowedSchemesByTag: { img: ['http', 'https', 'data'] },
     allowProtocolRelative: false,
     disallowedTagsMode: 'discard',
-    allowVulnerableTags: true, // <style> is kept deliberately; cleanCss() hardens it
     transformTags: {
-      '*': transformStyleTag,
+      '*': transformInlineStyle,
     },
   });
   return injectCsp(clean);

@@ -51,27 +51,77 @@ describe('sanitizePreviewHtml — §8.1 policy', () => {
     expect(clean).toContain('Hi {{firstName}}');
   });
 
-  it('keeps remote images but strips unsafe URL schemes', () => {
+  it('drops every <style> element and its contents (H3)', () => {
     const clean = sanitizePreviewHtml(HOSTILE);
-    expect(clean).toContain('src="https://cdn.example.com/assets/abc.png"');
-    expect(clean).toContain('alt="Logo"');
-    expect(clean).not.toMatch(/src\s*=\s*"javascript:/i);
-  });
-
-  it('neutralises CSS @import and url() exfiltration vectors', () => {
-    const clean = sanitizePreviewHtml(HOSTILE);
+    expect(clean).not.toMatch(/<style/i);
     expect(clean).not.toMatch(/@import/i);
     expect(clean).not.toMatch(/url\s*\(/i);
     expect(clean).not.toContain('evil.example');
-    expect(clean).toContain('color: #222');
+    expect(clean).not.toContain('color: #222');
   });
 
-  it('injects a defense-in-depth CSP meta tag exactly once', () => {
+  it('neutralises @import, expression() and url(javascript:) in every form (H3)', () => {
+    const payloads = [
+      '<html><head></head><body><style>@import"https://evil.example/b.css";</style><p>hi</p></body></html>',
+      '<html><head></head><body><style>@import url("https://evil.example/b.css");</style><p>hi</p></body></html>',
+      '<html><body><style>p{width:expression(alert(1));background:url(javascript:alert(2))}</style><p style="width:expression(alert(3));background:url(javascript:alert(4))">x</p></body></html>',
+      '<html><body><p style="background:url(https://evil.example/pixel.png)">x</p></body></html>',
+    ];
+    for (const payload of payloads) {
+      const clean = sanitizePreviewHtml(payload);
+      expect(clean).not.toMatch(/<style/i);
+      expect(clean).not.toMatch(/@import/i);
+      expect(clean).not.toMatch(/expression\s*\(/i);
+      expect(clean).not.toMatch(/url\s*\(/i);
+      expect(clean).not.toContain('evil.example');
+      expect(clean).not.toContain('javascript:');
+    }
+  });
+
+  it('replaces http(s) images with an inert placeholder block (BUG-3 / D2)', () => {
     const clean = sanitizePreviewHtml(HOSTILE);
-    const occurrences = clean.match(/Content-Security-Policy/g) ?? [];
-    expect(occurrences).toHaveLength(1);
+    expect(clean).not.toMatch(/<img[^>]+src\s*=\s*["']?https?:/i);
+    expect(clean).toContain('data-blocked-src="https://cdn.example.com/assets/abc.png"');
+    expect(clean).toContain('class="blocked-image"');
+    expect(clean).toContain('Image blocked in preview');
+    expect(clean).not.toContain('alt="Logo"');
+  });
+
+  it('keeps data: URI images so nothing needs a network request', () => {
+    const clean = sanitizePreviewHtml(
+      '<html><body><img src="data:image/png;base64,iVBORw0KGgo=" alt="pixel"></body></html>',
+    );
+    expect(clean).toContain('<img');
+    expect(clean).toContain('src="data:image/png;base64,iVBORw0KGgo="');
+  });
+
+  it('leaves no http(s) URL in an attribute the browser would fetch', () => {
+    const clean = sanitizePreviewHtml(HOSTILE);
+    expect(clean).not.toMatch(/\s(?:src|href|poster|action|data)\s*=\s*["'][^"']*(?:https?:)?\/\//i);
+  });
+
+  it('always emits exactly one CSP meta even when the template mentions it (H1)', () => {
+    const attacker = `<!doctype html><html><head><title>b</title></head>
+      <body><div title="Content-Security-Policy">x</div></body></html>`;
+    const clean = sanitizePreviewHtml(attacker);
+    expect(clean).toContain('http-equiv="Content-Security-Policy"');
+    expect(clean.match(/http-equiv="Content-Security-Policy"/gi) ?? []).toHaveLength(1);
     expect(clean).toContain("default-src 'none'");
-    expect(clean).toContain("form-action 'none'");
+  });
+
+  it('replaces a pre-existing CSP meta instead of appending a second', () => {
+    const dirty = `<!doctype html><html><head>
+      <meta http-equiv="Content-Security-Policy" content="default-src *">
+      </head><body>hi</body></html>`;
+    const clean = sanitizePreviewHtml(dirty);
+    expect(clean.match(/http-equiv="Content-Security-Policy"/gi) ?? []).toHaveLength(1);
+    expect(clean).not.toContain('default-src *');
+  });
+
+  it('creates a <head> when the template has none', () => {
+    const clean = sanitizePreviewHtml('<div>fragment</div>');
+    expect(clean).toMatch(/^<head><meta http-equiv="Content-Security-Policy"/);
+    expect(clean).toContain('<div>fragment</div>');
   });
 
   it('is idempotent for already-sanitized markup', () => {
@@ -80,8 +130,9 @@ describe('sanitizePreviewHtml — §8.1 policy', () => {
     expect(twice).toBe(once);
   });
 
-  it('cleanCss strips imports and expressions', () => {
-    const css = '@import url(x.css); p { width: expression(alert(1)); background: url("https://x") }';
+  it('cleanCss strips imports (with or without whitespace) and expressions', () => {
+    const css =
+      '@import"x.css";@import url(y.css); p { width: expression(alert(1)); background: url("https://x") }';
     const cleaned = cleanCss(css);
     expect(cleaned).not.toMatch(/@import/);
     expect(cleaned).not.toMatch(/expression\s*\(/);
