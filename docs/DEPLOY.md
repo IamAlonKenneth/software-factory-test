@@ -172,9 +172,10 @@ docker compose -f deploy/compose.yaml --env-file deploy/.env.production \
 ```
 
 Migrations still run at API start; the managed database needs a role that can
-`CREATE TABLE`/`CREATE INDEX` on first deploy. The S3 storage driver is a stub in
-the current tree (see [Known gaps](#known-gaps)); do not flip `STORAGE_DRIVER=s3`
-until the driver lands.
+`CREATE TABLE`/`CREATE INDEX` on first deploy. The S3 driver is implemented
+(`api/src/storage/s3.ts`) but has never carried bytes on real infrastructure — treat the first
+switch as a pilot and work through `RUNBOOK.md` §6(c). With `STORAGE_DRIVER=s3` the API answers
+`501` on `/media` and stored URLs come from `CDN_BASE_URL`, so the bucket needs a public origin.
 
 ## Stored assets (`/media`)
 
@@ -269,11 +270,11 @@ the site origin — do not remove these headers at the edge.
 
 | Gap | Impact | Owner |
 |---|---|---|
-| `S3Storage` is a stub (`api/src/storage/index.ts`) | `STORAGE_DRIVER=s3` fails every write; MinIO/R2 cannot be used yet | S3 + worker work order |
-| `api/dist/worker.js` does not exist yet | the worker container exits with `MODULE_NOT_FOUND` until the worker lands; the API and gallery are unaffected (`THUMBNAILS=off`) | S3 + worker work order |
+| `S3Storage` has never run against real infrastructure | the driver is implemented (`api/src/storage/s3.ts`, commit `04855d1`) and unit-tested with a fake client; the first real MinIO/R2 round-trip is unproven. `/media` returns `501` in this mode by design — the bucket needs a public origin. | ops / deploy (`RUNBOOK.md` §6(c)) |
+| Thumbnail rendering has never run against a real browser | the worker (`api/dist/worker.js`) and Playwright/Chromium image are built and statically validated, but no render has been observed: the QA pipeline used a fake renderer. | ops / deploy (`RUNBOOK.md` §6(b)) |
 | Worker image is only statically validated in CI | no Docker daemon on the CI host, so the `--prod` runtime tree and the Playwright/Chromium pairing are proven on the deploy host by the pre-release checks above; a broken build surfaces there | ops / deploy |
 | MinIO image registry churn | MinIO stopped publishing community images to Docker Hub; the pinned tag lives on `quay.io` and some networks get 401 for anonymous pulls. Override `MINIO_IMAGE` with a verified mirror, or use the managed profile. | ops |
-| Worker healthcheck is process-based | it proves the process exists, not that renders succeed; add a heartbeat endpoint when the worker lands | S3 + worker work order |
+| Worker healthcheck is process-based | it proves the process exists, not that renders succeed; add a heartbeat endpoint | ops / deploy |
 
 ---
 
