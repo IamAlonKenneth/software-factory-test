@@ -12,9 +12,17 @@
 # they arrive with the archive — the script asserts they are there and refuses to
 # build a partial bundle.
 #
-# Reproducible: tar entries are sorted, owned by 0/0 and stamped with the HEAD
-# commit time, and gzip is invoked with -n (no name/mtime in the header). Two
-# runs on the same commit produce the same sha256.
+# Re-runnable: the same sha is overwritten in place, never accumulated.
+#
+# Byte-reproducible on demand: tar entries are sorted, owned by 0/0 and stamped
+# with one mtime, and gzip runs with -n (no name/mtime in the header). Set
+# SOURCE_DATE_EPOCH to make the tarball byte-identical across runs:
+#
+#   SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD) scripts/build-bundle.sh
+#
+# Without it, `build_date` records the real packaging time (one-second
+# resolution), which is provenance the operator can trust — so two runs are not
+# byte-identical. The manifest says which epoch was used.
 #
 # Usage:
 #   scripts/build-bundle.sh                 # clean tree only (refuses otherwise)
@@ -69,8 +77,15 @@ SHA=$(git rev-parse HEAD)
 SHORT=$(git rev-parse --short=12 HEAD)
 BRANCH=$(git rev-parse --abbrev-ref HEAD)
 COMMIT_ISO=$(git show -s --format=%cI HEAD)
-COMMIT_EPOCH=$(git show -s --format=%ct HEAD)
-BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+# SOURCE_DATE_EPOCH is the standard hook for byte-reproducible artifacts. Default
+# to "now" so build_date is real provenance; the manifest records which one won.
+BUILD_EPOCH=${SOURCE_DATE_EPOCH:-$(date -u +%s)}
+BUILD_DATE=$(date -u -d "@$BUILD_EPOCH" +%Y-%m-%dT%H:%M:%SZ)
+if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
+  BUILD_DATE_SOURCE="SOURCE_DATE_EPOCH"
+else
+  BUILD_DATE_SOURCE="wall clock"
+fi
 BUILD_HOST=$(hostname 2>/dev/null || echo unknown)
 ROOT_NAME="$ROOT_PREFIX-$SHORT"
 TARBALL="$OUT_DIR/$ROOT_NAME.tar.gz"
@@ -185,6 +200,8 @@ PAYLOAD_BYTES=$(find "$STAGE_ROOT" -type f -printf '%s\n' | awk '{s+=$1} END {pr
   printf 'git_branch=%s\n' "$BRANCH"
   printf 'git_commit_date=%s\n' "$COMMIT_ISO"
   printf 'build_date=%s\n' "$BUILD_DATE"
+  printf 'build_date_source=%s\n' "$BUILD_DATE_SOURCE"
+  printf 'source_date_epoch=%s\n' "$BUILD_EPOCH"
   printf 'build_host=%s\n' "$BUILD_HOST"
   printf 'built_from=%s\n' "$SOURCE_KIND"
   printf 'dirty=%s\n' "$([ "$ALLOW_DIRTY" -eq 1 ] && [ -n "$STATUS" ] && echo yes || echo no)"
@@ -220,10 +237,12 @@ trap "rm -f '$TMP_TARBALL'; rm -rf '$WORK_DIR'" EXIT
 tar -C "$STAGE" \
   --sort=name \
   --owner=0 --group=0 --numeric-owner \
-  --mtime="@$COMMIT_EPOCH" \
+  --mtime="@$BUILD_EPOCH" \
   --format=gnu \
   -cf - "$ROOT_NAME" | gzip -n -9 >"$TMP_TARBALL"
 mv -f "$TMP_TARBALL" "$TARBALL"
+# mktemp creates 0600; the operator usually scp's as another user.
+chmod 0644 "$TARBALL"
 
 TARBALL_SHA=$(sha256sum "$TARBALL" | cut -d' ' -f1)
 TARBALL_SIZE=$(wc -c <"$TARBALL" | tr -d ' ')

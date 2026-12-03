@@ -18,7 +18,7 @@ is the first run anywhere.
 
 | Step | Where it was proven |
 |---|---|
-| Bundle build, `sha256sum -c`, manifest, reproducibility | factory host, real run (§2) |
+| Bundle build, `sha256sum -c`, manifest, `--dirty` refusal, byte-reproducibility with `SOURCE_DATE_EPOCH` | factory host, real run (§2) |
 | The §3 configuration block (secrets, DSN, fail-closed grep) | factory host, real run against a copy of the example file |
 | Compose file structure / profiles / pinned tags | static review only — **no Docker daemon on the factory host** |
 | `docker compose … up`, migrations, container health | **your VM** (`# untested locally`) |
