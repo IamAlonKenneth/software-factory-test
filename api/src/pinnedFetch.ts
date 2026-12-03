@@ -1,5 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
+import { isIP } from 'node:net';
 import { Readable } from 'node:stream';
 
 /**
@@ -101,7 +102,7 @@ export async function pinnedFetch(
     headers: requestHeaders(init, target),
     // The only address this request may dial. No second resolution can happen.
     lookup: createPinnedLookup(pinned) as unknown as http.RequestOptions['lookup'],
-    servername: secure ? hostname : undefined,
+    servername: secure && isIP(hostname) === 0 ? hostname : undefined,
     signal: init.signal ?? undefined,
   });
 

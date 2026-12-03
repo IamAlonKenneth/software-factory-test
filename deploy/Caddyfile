@@ -8,13 +8,13 @@
 # are reachable only on the Compose network, so the edge is the single trust
 # boundary.
 #
-# ## TRUST_PROXY — required application change
+# ## TRUST_PROXY — required behind Caddy
 #
 # Caddy forwards the client address as `X-Forwarded-For` and the original scheme
-# as `X-Forwarded-Proto` (it strips any client-supplied values first, because no
-# trusted upstream is configured). Fastify ignores those headers until
-# `trustProxy` is enabled. Without it, `request.ip` inside the API is Caddy's
-# container IP, which means:
+# as `X-Forwarded-Proto` (it replaces any client-supplied values, because no
+# trusted upstream is configured). The API only reads them when `TRUST_PROXY=true`
+# (default false), which is why `deploy/.env.production.example` sets it. Without
+# it, `request.ip` inside the API is Caddy's container IP, which means:
 #
 #   * `POST /api/v1/auth/login` rate limiting (5 failures / 15 min, per IP) turns
 #     into one global bucket for every client — one attacker locks the admin out;
@@ -22,12 +22,8 @@
 #     useless;
 #   * request logs attribute every call to the proxy.
 #
-# The app has no such setting today (`api/src/app.ts`, `FastifyServerOptions`
-# block, ~line 159). It must gain `trustProxy: true` — safe here only because the
-# API is not published to the host and Caddy is the only peer — read from the
-# environment so the fs/S3 and local dev setups stay unchanged. Until that ships,
-# deploy with the API exposed only to Caddy and treat rate limiting as global.
-# See docs/DEPLOY.md "Required follow-up: trusted proxy".
+# Safe here only because the API is not published to the host and Caddy is its
+# only peer. See docs/DEPLOY.md "Trusted proxy".
 {
 	email {$ACME_EMAIL}
 	# Admin API stays inside the container network namespace: Caddy's own
