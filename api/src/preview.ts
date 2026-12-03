@@ -1,4 +1,5 @@
 import sanitizeHtml from 'sanitize-html';
+import { PROXY_PATH } from './proxy.js';
 
 // §8.1 sanitization policy. Deliberately default-deny: only the listed tags and
 // attributes survive. Email HTML is table + inline-style heavy, so those are kept.
@@ -67,18 +68,20 @@ const ALLOWED_ATTRIBUTES: sanitizeHtml.IOptions['allowedAttributes'] = {
     'title',
   ],
   a: ['href', 'name', 'target', 'rel'],
-  img: ['src', 'alt', 'width', 'height', 'border'],
-  // Emitted by sanitizePreviewHtml() when a remote image is replaced.
+  img: ['src', 'alt', 'width', 'height', 'border', 'referrerpolicy', 'loading'],
+  // Emitted by sanitizePreviewHtml() when an image cannot be proxied.
   div: ['data-blocked-src'],
 };
 
-// Remote images are never loaded in the preview (ADR 0003 D2); only data: URIs
-// can render without a network request from the viewer's browser.
+// §8.3 (ADR 0004 D1): remote images are rewritten to our own proxy endpoint, so
+// the iframe only ever loads from our origin plus data: URIs. `https:` is
+// deliberately absent — nothing in the preview may fetch a third-party host.
 const CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; img-src data:; " +
+  "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; " +
   "base-uri 'none'; form-action 'none'";
 
 const REMOTE_SRC = /^(?:https?:)?\/\//i;
+const ABSOLUTE_HTTP_SRC = /^https?:\/\//i;
 
 /**
  * Browsers drop tabs, newlines and other C0 controls when parsing a URL and
@@ -108,23 +111,41 @@ export function cleanCss(css: string): string {
 }
 
 /**
- * Replaces every `<img>` whose `src` is http(s) or protocol-relative with an
- * inert placeholder block. Running inside `transformTags` means the value has
- * already been entity-decoded by the parser, so `&#104;ttp://…` and
- * `http&#58;//…` are recognised too (SEC-20). The original URL is kept only in
- * `data-blocked-src` for diagnostics; nothing the browser would fetch
- * survives. data: URIs are left for the sanitizer to keep.
+ * Rewrites every `<img>` whose `src` is http(s) to the §8.3 proxy endpoint, so
+ * the browser only ever talks to our origin. Running inside `transformTags`
+ * means the value has already been entity-decoded by the parser, so
+ * `&#104;ttp://…` and `http&#58;//…` are recognised too (SEC-20).
+ *
+ * A src that is remote but has no scheme (protocol-relative `//host/x`) cannot
+ * be handed to the proxy as-is, so it keeps the inert placeholder with
+ * `data-blocked-src`. data: URIs are left untouched and same-origin relative
+ * URLs pass through.
  */
-function blockRemoteImageTag(
+function proxyRemoteImageTag(
   tagName: string,
   attribs: Record<string, string>,
 ): { tagName: string; attribs: Record<string, string>; text?: string } {
   const src = typeof attribs.src === 'string' ? attribs.src.trim() : '';
   if (!isRemoteSrc(src)) return { tagName, attribs };
+
+  const normalized = normalizedSrc(src);
+  if (!ABSOLUTE_HTTP_SRC.test(normalized)) {
+    return {
+      tagName: 'div',
+      attribs: { 'data-blocked-src': src, class: 'blocked-image' },
+      text: 'Image blocked in preview',
+    };
+  }
+
   return {
-    tagName: 'div',
-    attribs: { 'data-blocked-src': src, class: 'blocked-image' },
-    text: 'Image blocked in preview',
+    tagName,
+    attribs: {
+      ...attribs,
+      src: `${PROXY_PATH}?u=${encodeURIComponent(normalized)}`,
+      // The iframe must not leak the original host through the Referer header.
+      referrerpolicy: 'no-referrer',
+      loading: 'lazy',
+    },
   };
 }
 
@@ -168,17 +189,17 @@ export function sanitizePreviewHtml(dirty: string): string {
     allowedTags: ALLOWED_TAGS,
     allowedAttributes: ALLOWED_ATTRIBUTES,
     allowedSchemes: ['http', 'https', 'mailto'],
-    // Defence in depth (SEC-20): the CSP only permits data: images, so the
-    // sanitizer now enforces the same rule. Anything that somehow escapes the
-    // placeholder rewrite above loses its src instead of keeping a fetchable
-    // remote URL. Entity-encoded schemes are decoded before this check.
+    // Defence in depth (SEC-20): only data: and same-origin proxy paths may be
+    // an image source, so the CSP and the sanitizer agree. Anything that escapes
+    // the rewrite above loses its src instead of keeping a fetchable remote URL.
+    // Entity-encoded schemes are decoded before this check.
     allowedSchemesByTag: { img: ['data'] },
     allowProtocolRelative: false,
     disallowedTagsMode: 'discard',
     transformTags: {
       '*': transformInlineStyle,
       // Sees the entity-decoded src, unlike a pre-pass over the raw string.
-      img: blockRemoteImageTag,
+      img: proxyRemoteImageTag,
     },
   });
   return injectCsp(clean);

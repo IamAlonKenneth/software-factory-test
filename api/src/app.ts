@@ -11,10 +11,15 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import dotenv from 'dotenv';
 import { createDb, type Db } from './db.js';
-import { createStorage, type StorageDriver } from './storage/index.js';
+import {
+  createStorage,
+  type S3StorageConfig,
+  type StorageDriver,
+} from './storage/index.js';
 import { RateLimiter, registerAuthRoutes } from './auth.js';
 import { registerTemplateRoutes } from './routes/templates.js';
 import { registerHealthRoutes } from './routes/health.js';
+import { registerProxyRoutes, type ProxyRouteOptions } from './proxy.js';
 import { ApiError, errorEnvelope, type ErrorCode } from './errors.js';
 
 export interface AppConfig {
@@ -24,11 +29,22 @@ export interface AppConfig {
   storageDriver: 'fs' | 's3';
   storageDir: string;
   publicBaseUrl: string;
+  /** S3 driver settings; null unless any `S3_*` variable is set. */
+  s3: S3StorageConfig | null;
+  /** Public CDN origin used for `publicUrl()` when set (spec §9.1). */
+  cdnBaseUrl: string | null;
+  /** Thumbnail worker poll interval (`WORKER_POLL_MS`, default 2 s). */
+  workerPollMs: number;
   appVersion: string;
   host: string;
   port: number;
   logLevel: string;
   thumbnails: 'on' | 'off';
+  /**
+   * ADR 0004 D1: `http:` image URLs are refused unless this is on, and it is
+   * forced off in production regardless of the environment variable.
+   */
+  allowInsecureProxy: boolean;
 }
 
 export interface AppDeps {
@@ -104,20 +120,61 @@ function requireSecret(env: NodeJS.ProcessEnv, name: string, shipped: Set<string
   return value;
 }
 
+/**
+ * Reads the S3 driver settings from the environment. Returns null when no S3
+ * variable is set at all, so an `fs` deployment has no half-configured object.
+ *
+ * `S3_ENDPOINT` + `S3_FORCE_PATH_STYLE` are for MinIO/R2; on AWS both can be
+ * omitted. Credentials are optional so an instance-role can supply them.
+ */
+export function loadS3Config(env: NodeJS.ProcessEnv = process.env): S3StorageConfig | null {
+  const bucket = env.S3_BUCKET?.trim();
+  const endpoint = env.S3_ENDPOINT?.trim() || null;
+  const accessKeyId = env.S3_ACCESS_KEY_ID?.trim() ?? '';
+  const secretAccessKey = env.S3_SECRET_ACCESS_KEY ?? '';
+  const region = env.S3_REGION?.trim() || 'us-east-1';
+  const cdnBaseUrl = env.CDN_BASE_URL?.trim() || null;
+
+  if (!bucket && !endpoint && !accessKeyId && !secretAccessKey && !cdnBaseUrl) {
+    return null;
+  }
+
+  return {
+    region,
+    bucket: bucket ?? '',
+    endpoint,
+    accessKeyId,
+    secretAccessKey,
+    forcePathStyle: env.S3_FORCE_PATH_STYLE === 'true',
+    cdnBaseUrl,
+  };
+}
+
+function positiveInt(value: string | undefined, fallback: number): number {
+  const parsed = Number.parseInt(value ?? '', 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const shipped = shippedCredentialValues();
+  const isProduction = env.NODE_ENV === 'production';
   return {
     adminPassword: requireSecret(env, 'ADMIN_PASSWORD', shipped),
     sessionSecret: requireSecret(env, 'SESSION_SECRET', shipped),
-    isProduction: env.NODE_ENV === 'production',
+    isProduction,
     storageDriver: env.STORAGE_DRIVER === 's3' ? 's3' : 'fs',
     storageDir: env.STORAGE_DIR ?? './var/storage',
     publicBaseUrl: env.PUBLIC_BASE_URL ?? 'http://127.0.0.1:3000/assets',
+    s3: loadS3Config(env),
+    cdnBaseUrl: env.CDN_BASE_URL?.trim() || null,
+    workerPollMs: positiveInt(env.WORKER_POLL_MS, 2000),
     appVersion: env.APP_VERSION ?? '1.0.0',
     host: env.HOST ?? '127.0.0.1',
     port: Number.parseInt(env.PORT ?? '3000', 10),
     logLevel: env.LOG_LEVEL ?? 'info',
     thumbnails: env.THUMBNAILS === 'on' ? 'on' : 'off',
+    // ADR 0004 D1: http is a local-dev convenience only. Production ignores it.
+    allowInsecureProxy: !isProduction && env.ALLOW_INSECURE_PROXY === 'true',
   };
 }
 
@@ -126,6 +183,8 @@ export interface BuildAppOptions {
   storage?: StorageDriver;
   config?: AppConfig;
   logger?: boolean;
+  /** Injectable image-proxy hop (tests pass stubs; production uses fetch + DNS). */
+  proxy?: ProxyRouteOptions;
 }
 
 function statusToCode(status: number): ErrorCode {
@@ -134,6 +193,8 @@ function statusToCode(status: number): ErrorCode {
   if (status === 404) return 'not_found';
   if (status === 405) return 'method_not_allowed';
   if (status === 429) return 'rate_limited';
+  if (status === 502) return 'bad_gateway';
+  if (status === 504) return 'gateway_timeout';
   if (status === 503) return 'service_unavailable';
   if (status >= 400 && status < 500) return 'invalid_request';
   return 'internal';
@@ -145,6 +206,8 @@ function statusToMessage(status: number): string {
   if (status === 404) return 'Resource not found.';
   if (status === 405) return 'Method not allowed for this path.';
   if (status === 429) return 'Rate limit exceeded.';
+  if (status === 502) return 'An upstream dependency returned an invalid response.';
+  if (status === 504) return 'An upstream dependency timed out.';
   if (status === 503) return 'A dependency is unavailable.';
   if (status >= 400 && status < 500) return 'The request could not be processed.';
   return 'Internal server error.';
@@ -175,7 +238,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   const db = options.db ?? createDb(undefined, app.log);
   const storage =
     options.storage ??
-    createStorage(config.storageDriver, config.storageDir, config.publicBaseUrl);
+    createStorage(config.storageDriver, config.storageDir, config.publicBaseUrl, {
+      s3: config.s3 ?? undefined,
+    });
   const deps: AppDeps = {
     db,
     storage,
@@ -246,6 +311,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   registerHealthRoutes(app, deps);
   registerAuthRoutes(app, deps);
   registerTemplateRoutes(app, deps);
+  // §8.3 — the only outbound fetch path; guards live in proxy.ts.
+  registerProxyRoutes(app, deps, options.proxy ?? {});
 
   app.addHook('onClose', async () => {
     if (ownsDb) await db.close();

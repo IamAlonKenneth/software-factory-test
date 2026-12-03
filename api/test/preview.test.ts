@@ -78,13 +78,22 @@ describe('sanitizePreviewHtml — §8.1 policy', () => {
     }
   });
 
-  it('replaces http(s) images with an inert placeholder block (BUG-3 / D2)', () => {
+  it('rewrites http(s) images to the same-origin proxy (D1 / §8.3)', () => {
     const clean = sanitizePreviewHtml(HOSTILE);
     expect(clean).not.toMatch(/<img[^>]+src\s*=\s*["']?https?:/i);
-    expect(clean).toContain('data-blocked-src="https://cdn.example.com/assets/abc.png"');
-    expect(clean).toContain('class="blocked-image"');
-    expect(clean).toContain('Image blocked in preview');
-    expect(clean).not.toContain('alt="Logo"');
+    expect(clean).toContain(
+      'src="/api/v1/preview/image?u=https%3A%2F%2Fcdn.example.com%2Fassets%2Fabc.png"',
+    );
+    expect(clean).not.toContain('data-blocked-src');
+    expect(clean).not.toContain('blocked-image');
+    // Display attributes survive so the layout still looks like the email.
+    expect(clean).toContain('alt="Logo"');
+  });
+
+  it('allows only same-origin and data: images in the preview CSP', () => {
+    const clean = sanitizePreviewHtml(HOSTILE);
+    expect(clean).toContain("img-src 'self' data:");
+    expect(clean).not.toMatch(/img-src[^;"]*https:/i);
   });
 
   it('keeps data: URI images so nothing needs a network request', () => {
@@ -95,34 +104,41 @@ describe('sanitizePreviewHtml — §8.1 policy', () => {
     expect(clean).toContain('src="data:image/png;base64,iVBORw0KGgo="');
   });
 
-  it('blocks entity-encoded remote images (SEC-20)', () => {
+  it('routes entity-encoded remote images through the proxy (SEC-20)', () => {
     const payloads = [
-      '<img src="&#104;ttp://127.0.0.1:8899/reg-entity.png">',
-      '<img src="http&#58;//127.0.0.1:8899/reg-colon.png">',
-      '<img src="&#x68;ttp&#x3a;//127.0.0.1:8899/hex.png">',
-      '<img src="http://127.0.0.1:8899/tab.png&#x20;">',
-      '<img src="&#104;ttps://evil.example/e.png">',
-    ];
-    for (const payload of payloads) {
+      ['<img src="&#104;ttp://127.0.0.1:8899/reg-entity.png">', 'http://127.0.0.1:8899/reg-entity.png'],
+      ['<img src="http&#58;//127.0.0.1:8899/reg-colon.png">', 'http://127.0.0.1:8899/reg-colon.png'],
+      ['<img src="&#x68;ttp&#x3a;//127.0.0.1:8899/hex.png">', 'http://127.0.0.1:8899/hex.png'],
+      ['<img src="&#104;ttps://evil.example/e.png">', 'https://evil.example/e.png'],
+    ] as const;
+    for (const [payload, original] of payloads) {
       const clean = sanitizePreviewHtml(payload);
-      expect(clean, payload).toContain('data-blocked-src');
-      expect(clean, payload).toMatch(/class="blocked-image"/);
-      expect(clean, payload).not.toMatch(/<img/i);
-      expect(clean, payload).not.toMatch(/<img[^>]*\ssrc\s*=/i);
+      expect(clean, payload).toContain(
+        `src="/api/v1/preview/image?u=${encodeURIComponent(original)}"`,
+      );
+      expect(clean, payload).not.toMatch(/<img[^>]*\ssrc\s*=\s*["']?(?:https?:)?\/\//i);
+      expect(clean, payload).not.toContain('data-blocked-src');
     }
   });
 
-  it('blocks protocol-relative and backslash-obfuscated remote images (SEC-20)', () => {
-    const payloads = [
-      '<img src="//127.0.0.1:8899/pr.png">',
-      '<img src="http:\\\\127.0.0.1:8899\\bs.png">',
-      '<img src="ht\ntp://127.0.0.1:8899/nl.png">',
-    ];
-    for (const payload of payloads) {
+  it('proxies whitespace- and backslash-obfuscated remote images but blocks protocol-relative ones (SEC-20)', () => {
+    const proxied = [
+      ['<img src="http:\\\\127.0.0.1:8899\\bs.png">', 'http://127.0.0.1:8899/bs.png'],
+      ['<img src="ht\ntp://127.0.0.1:8899/nl.png">', 'http://127.0.0.1:8899/nl.png'],
+      ['<img src="http://127.0.0.1:8899/tab.png&#x20;">', 'http://127.0.0.1:8899/tab.png'],
+    ] as const;
+    for (const [payload, original] of proxied) {
       const clean = sanitizePreviewHtml(payload);
-      expect(clean, payload).toContain('data-blocked-src');
-      expect(clean, payload).not.toMatch(/<img[^>]*\ssrc\s*=/i);
+      expect(clean, payload).toContain(
+        `src="/api/v1/preview/image?u=${encodeURIComponent(original)}"`,
+      );
+      expect(clean, payload).not.toMatch(/<img[^>]*\ssrc\s*=\s*["']?(?:https?:)?\/\//i);
     }
+
+    // No scheme means nothing the proxy could validate: keep the inert block.
+    const protocolRelative = sanitizePreviewHtml('<img src="//127.0.0.1:8899/pr.png">');
+    expect(protocolRelative).toContain('data-blocked-src="//127.0.0.1:8899/pr.png"');
+    expect(protocolRelative).not.toMatch(/<img/i);
   });
 
   it('leaves no http(s) URL in an attribute the browser would fetch', () => {

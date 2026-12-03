@@ -1,6 +1,13 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { assertSafeKey } from './keys.js';
+import {
+  S3Storage as S3StorageImpl,
+  type S3ClientLike,
+  type S3StorageConfig,
+  type S3SdkLoader,
+} from './s3.js';
 
 export interface StorageDriver {
   readonly kind: 'fs' | 's3';
@@ -11,11 +18,8 @@ export interface StorageDriver {
   health(): Promise<boolean>;
 }
 
-function assertSafeKey(key: string): void {
-  if (!/^[A-Za-z0-9._/-]+$/.test(key) || key.includes('..') || key.startsWith('/')) {
-    throw new Error(`Unsafe storage key: ${key}`);
-  }
-}
+export { S3Storage } from './s3.js';
+export type { S3ClientLike, S3StorageConfig, S3SdkLoader } from './s3.js';
 
 export class FsStorage implements StorageDriver {
   readonly kind = 'fs' as const;
@@ -74,39 +78,31 @@ export class FsStorage implements StorageDriver {
   }
 }
 
-/** Production driver stub: the S3 interface exists, the SDK is intentionally absent locally. */
-export class S3Storage implements StorageDriver {
-  readonly kind = 's3' as const;
-  private readonly reason =
-    'S3 storage is not configured locally (ADR 0002); set STORAGE_DRIVER=fs';
-
-  async put(_key: string, _body: Buffer, _contentType: string): Promise<void> {
-    throw new Error(this.reason);
-  }
-
-  async get(_key: string): Promise<Buffer | null> {
-    throw new Error(this.reason);
-  }
-
-  async delete(_key: string): Promise<void> {
-    throw new Error(this.reason);
-  }
-
-  publicUrl(key: string): string {
-    return key;
-  }
-
-  async health(): Promise<boolean> {
-    return false;
-  }
+/**
+ * Factory used by the API and the worker. `fs` stays the default and is
+ * behaviourally unchanged; `s3` requires `S3_*` configuration.
+ */
+export interface StorageFactoryOptions {
+  s3?: S3StorageConfig;
+  /** Injected S3 client (tests). Production builds the SDK client lazily. */
+  s3Client?: S3ClientLike;
 }
 
 export function createStorage(
   driver: string,
   root: string,
   publicBaseUrl: string,
+  options: StorageFactoryOptions = {},
 ): StorageDriver {
-  if (driver === 's3') return new S3Storage();
+  if (driver === 's3') {
+    if (!options.s3) {
+      throw new Error(
+        'STORAGE_DRIVER=s3 requires S3 configuration: set S3_REGION, S3_BUCKET, ' +
+          'S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY (and S3_ENDPOINT for MinIO/R2).',
+      );
+    }
+    return new S3StorageImpl(options.s3, { client: options.s3Client });
+  }
   return new FsStorage(root, publicBaseUrl);
 }
 

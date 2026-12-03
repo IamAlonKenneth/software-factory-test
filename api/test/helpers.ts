@@ -4,6 +4,7 @@ import { buildApp, loadConfig, type AppConfig } from '../src/app.js';
 import { createDb, type Db } from '../src/db.js';
 import { createStorage } from '../src/storage/index.js';
 import { generateApiKey } from '../src/auth.js';
+import type { ProxyRouteOptions } from '../src/proxy.js';
 
 export interface TestContext {
   app: FastifyInstance;
@@ -12,11 +13,18 @@ export interface TestContext {
   close(): Promise<void>;
 }
 
-export async function makeApp(): Promise<TestContext> {
-  const config = loadConfig();
+export interface MakeAppOptions {
+  /** Stub the image proxy hop so route tests never touch DNS or the network. */
+  proxy?: ProxyRouteOptions;
+  /** Per-test config overrides (e.g. THUMBNAILS=on/off). */
+  config?: Partial<AppConfig>;
+}
+
+export async function makeApp(options: MakeAppOptions = {}): Promise<TestContext> {
+  const config: AppConfig = { ...loadConfig(), ...(options.config ?? {}) };
   const db = createDb();
   const storage = createStorage('fs', './var/test-storage', config.publicBaseUrl);
-  const app = buildApp({ db, storage, config, logger: false });
+  const app = buildApp({ db, storage, config, logger: false, proxy: options.proxy });
   await app.ready();
   return {
     app,

@@ -76,6 +76,14 @@ interface IngestOutcome {
 const SLUG_PATTERN = '^[a-z0-9][a-z0-9-]{0,63}[a-z0-9]$';
 const UUID_V4 =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+/**
+ * §13.4 (D4 reconciliation): the producer SDK sends the deterministic
+ * `Idempotency-Key = hex(sha256(html + "\n" + subject))` — the same bytes as
+ * `content_hash` (§7.3). Accepting only UUID v4 here would 400 every
+ * spec-compliant publish, so a 64-hex digest is valid too. Normalised to
+ * lowercase so case variants collapse onto the same key.
+ */
+const CONTENT_HASH_KEY = /^[0-9a-f]{64}$/i;
 
 const PUBLISH_SCHEMA = {
   type: 'object',
@@ -180,15 +188,16 @@ function webBaseUrl(publicBaseUrl: string): string {
 function idempotencyKeyOf(request: FastifyRequest): string {
   const raw = request.headers['idempotency-key'];
   const value = Array.isArray(raw) ? raw[0] : raw;
-  if (typeof value !== 'string' || !UUID_V4.test(value.trim())) {
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  if (!UUID_V4.test(trimmed) && !CONTENT_HASH_KEY.test(trimmed)) {
     throw new ApiError(
       'missing_idempotency_key',
       400,
-      'Idempotency-Key header is required and must be a UUID v4.',
+      'Idempotency-Key header is required and must be a UUID v4 or a 64-character sha256 hex digest.',
       { header: 'Idempotency-Key' },
     );
   }
-  return value.trim();
+  return CONTENT_HASH_KEY.test(trimmed) ? trimmed.toLowerCase() : trimmed;
 }
 
 function payloadBytes(request: FastifyRequest, body: PublishBody): number {
@@ -371,6 +380,7 @@ async function runIngest(
               description = $4,
               category = $5,
               tags = $6::text[],
+              thumbnail_state = 'pending',
               updated_at = now(),
               search_tsv = setweight(to_tsvector('english', $3), 'A')
                         || setweight(to_tsvector('english', $4), 'B')
@@ -381,10 +391,14 @@ async function runIngest(
     );
     template = updated.rows[0] ?? template;
 
-    await client.query(
-      `INSERT INTO thumbnail_job (version_id, status) VALUES ($1, 'pending')`,
-      [version.id],
-    );
+    // Spec §9.3 invariant: with THUMBNAILS=off there is no job at all, so the
+    // outbox cannot accumulate rows on a host that has no renderer (D3).
+    if (deps.config.thumbnails === 'on') {
+      await client.query(
+        `INSERT INTO thumbnail_job (version_id, status) VALUES ($1, 'pending')`,
+        [version.id],
+      );
+    }
     await client.query(
       `INSERT INTO ingest_event
          (template_id, version_id, source_agent, idempotency_key, payload_bytes, outcome)

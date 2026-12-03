@@ -7,6 +7,9 @@ process.env.SESSION_SECRET = 'test-session-secret-not-for-production';
 process.env.STORAGE_DRIVER = 'fs';
 process.env.STORAGE_DIR = './var/test-storage';
 process.env.PUBLIC_BASE_URL = 'http://127.0.0.1:3000/assets';
+// Tests never render: no Chromium on this host, and the worker tests inject
+// their own renderer. Keeping it off also documents the API's default gate.
+process.env.THUMBNAILS = 'off';
 process.env.APP_VERSION = '1.0.0';
 
 // Validate the isolation guard before any connection is opened, then point the

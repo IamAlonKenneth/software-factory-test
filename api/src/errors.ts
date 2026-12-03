@@ -10,6 +10,8 @@ export type ErrorCode =
   | 'payload_too_large'
   | 'unsupported_media_type'
   | 'rate_limited'
+  | 'bad_gateway'
+  | 'gateway_timeout'
   | 'internal'
   | 'service_unavailable';
 

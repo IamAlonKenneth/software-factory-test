@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   createApiKey,
@@ -177,6 +177,27 @@ describe('POST /api/v1/templates — ingest', () => {
     const response = await publish(ctx.app, apiKey, payload(), 'not-a-uuid');
     expect(response.statusCode).toBe(400);
     expect(response.json().error.code).toBe('missing_idempotency_key');
+  });
+
+  it('accepts the §13.4 deterministic 64-hex content hash as the Idempotency-Key and replays it', async () => {
+    const html = payload().html;
+    const subject = payload().subject;
+    const key = createHash('sha256').update(`${html}\n${subject}`, 'utf8').digest('hex');
+
+    const first = await publish(ctx.app, apiKey, payload(), key);
+    expect(first.statusCode).toBe(201);
+    expect(first.json().replayed).toBe(false);
+
+    // Same content, same derived key: a replay with the same version, and the
+    // upper-case variant of the same digest collapses onto the same key.
+    const replay = await publish(ctx.app, apiKey, payload(), key.toUpperCase());
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json()).toMatchObject({
+      template_id: first.json().template_id,
+      version: 1,
+      replayed: true,
+    });
+    expect(await counts()).toEqual({ templates: 1, versions: 1, events: 1 });
   });
 
   it('returns 401 unauthenticated when X-Api-Key is missing', async () => {
