@@ -181,10 +181,6 @@ function iso(value: Date | string | null): string | null {
   return (value instanceof Date ? value : new Date(value)).toISOString();
 }
 
-function webBaseUrl(publicBaseUrl: string): string {
-  return publicBaseUrl.replace(/\/assets\/?$/, '').replace(/\/+$/, '');
-}
-
 function idempotencyKeyOf(request: FastifyRequest): string {
   const raw = request.headers['idempotency-key'];
   const value = Array.isArray(raw) ? raw[0] : raw;
@@ -234,7 +230,9 @@ async function runIngest(
   bytes: number,
 ): Promise<IngestOutcome> {
   const hash = contentHash(body.html, body.subject);
-  const url = `${webBaseUrl(deps.config.publicBaseUrl)}/templates/${body.slug}`;
+  // P3-BUG-5: the public page is a SPA route on the web origin, not a path
+  // under PUBLIC_BASE_URL (which points at the /media asset store).
+  const url = `${deps.config.webBaseUrl}/t/${body.slug}`;
   const outcome = await withTransaction(db, async (client) => {
     // 5. Replay probe — same agent + same key returns the stored result, no writes.
     const replayed = await client.query<IngestEventRow>(

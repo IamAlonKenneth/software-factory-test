@@ -192,6 +192,13 @@ The route sends `Cache-Control: public, max-age=31536000, immutable`,
 a CDN and set `CDN_BASE_URL` (and, if you proxy the same origin, `PUBLIC_BASE_URL`)
 to that origin.
 
+A template's public **page** is not a stored asset. `POST /api/v1/templates`
+returns `url = ${WEB_BASE_URL}/t/<slug>` — a SPA route — while `thumbnail_url`
+stays on `PUBLIC_BASE_URL`. Set `WEB_BASE_URL` to the site origin (here
+`https://gallery.example.com`, the same host as `SITE_ADDRESS`); it is required in
+production and defaults to `http://127.0.0.1:5173` in development. Never point it
+at `/media`.
+
 ## Configuration reference
 
 | Variable | Required | Notes |
@@ -207,6 +214,7 @@ to that origin.
 | `HOST` / `PORT` | yes | `0.0.0.0` / `3000` in containers. |
 | `STORAGE_DRIVER` / `STORAGE_DIR` | yes | `fs` + `/data/storage` for v1. |
 | `PUBLIC_BASE_URL` | yes | Public origin for stored assets. Must end in `/media` — the API serves the storage volume there; `/assets` is the Vite build. |
+| `WEB_BASE_URL` | yes (production) | Origin of the SPA; publish returns `${WEB_BASE_URL}/t/<slug>`. Defaults to `http://127.0.0.1:5173` in dev and startup fails in production without it. |
 | `THUMBNAILS` | yes | `off` unless the worker has memory headroom. |
 | `S3_*`, `CDN_BASE_URL`, `WORKER_POLL_MS` | s3 | Reserved for the S3 driver + worker. |
 | `MINIO_ROOT_USER/PASSWORD` | bundled | MinIO admin credentials. |

@@ -29,7 +29,14 @@ export interface AppConfig {
   isProduction: boolean;
   storageDriver: 'fs' | 's3';
   storageDir: string;
+  /** Public origin for stored assets (always ends in `/media`). */
   publicBaseUrl: string;
+  /**
+   * P3-BUG-5: origin of the web app, used to build a template's public *page*
+   * URL (`<webBaseUrl>/t/<slug>`). Never derived from `publicBaseUrl`: a page is
+   * a SPA route, not a storage key. No trailing slash.
+   */
+  webBaseUrl: string;
   /** S3 driver settings; null unless any `S3_*` variable is set. */
   s3: S3StorageConfig | null;
   /** Public CDN origin used for `publicUrl()` when set (spec §9.1). */
@@ -156,6 +163,35 @@ function positiveInt(value: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+/**
+ * P3-BUG-5: a template's public page is a web route (`/t/<slug>`), not a
+ * storage path, so it gets its own origin instead of being derived from
+ * `PUBLIC_BASE_URL` (which points at `/media`). Required in production; dev
+ * falls back to the Vite server so `pnpm dev` needs no extra variable.
+ */
+export function resolveWebBaseUrl(env: NodeJS.ProcessEnv, isProduction: boolean): string {
+  const raw = (env.WEB_BASE_URL ?? '').trim().replace(/\/+$/, '');
+  if (raw.length === 0) {
+    if (isProduction) {
+      throw new Error(
+        'WEB_BASE_URL is required in production. Set it to the web app origin, e.g. https://gallery.example.com.',
+      );
+    }
+    return 'http://127.0.0.1:5173';
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error('WEB_BASE_URL must be an absolute http(s) URL, e.g. https://gallery.example.com.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('WEB_BASE_URL must use http or https.');
+  }
+  return raw;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const shipped = shippedCredentialValues();
   const isProduction = env.NODE_ENV === 'production';
@@ -168,6 +204,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     // P3-BUG-2: stored assets are public under the API's /media prefix. `/assets`
     // belongs to the SPA build and can never resolve a storage key.
     publicBaseUrl: env.PUBLIC_BASE_URL ?? 'http://127.0.0.1:3000/media',
+    // P3-BUG-5: template pages are SPA routes, so they use their own origin.
+    webBaseUrl: resolveWebBaseUrl(env, isProduction),
     s3: loadS3Config(env),
     cdnBaseUrl: env.CDN_BASE_URL?.trim() || null,
     workerPollMs: positiveInt(env.WORKER_POLL_MS, 2000),

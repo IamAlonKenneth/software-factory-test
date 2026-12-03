@@ -163,7 +163,7 @@ $ template-gallery publish --file out.html --slug welcome-email --agent lifecycl
 
 $ template-gallery publish --file out.html --slug welcome-email --agent lifecycle-bot
 published welcome-email v1
-  http://127.0.0.1:3000/templates/welcome-email
+  http://127.0.0.1:5173/t/welcome-email
 
 $ template-gallery publish --file out.html --slug welcome-email --agent lifecycle-bot
 replayed welcome-email v1 — unchanged content, no new version

@@ -71,6 +71,33 @@ describe('POST /api/v1/templates — ingest', () => {
     expect(detail.json().current_version.version).toBe(1);
   });
 
+  it('returns the web page URL, not a /media storage path (P3-BUG-5)', async () => {
+    const response = await publish(ctx.app, apiKey, payload());
+    expect(response.statusCode).toBe(201);
+    const body = response.json();
+    expect(body.url).toBe('http://127.0.0.1:5173/t/welcome-email');
+    expect(body.url).not.toContain('/media');
+  });
+
+  it('keeps thumbnail_url on PUBLIC_BASE_URL, separate from the page URL (P3-BUG-5)', async () => {
+    const idempotencyKey = randomUUID();
+    const first = await publish(ctx.app, apiKey, payload(), idempotencyKey);
+    expect(first.statusCode).toBe(201);
+    const templateId = first.json().template_id as string;
+    const thumbnail = `${ctx.config.publicBaseUrl}/templates/${templateId}/versions/1/thumbnail.webp`;
+    await ctx.db.query(
+      'UPDATE template_version SET thumbnail_url = $1 WHERE template_id = $2 AND version = 1',
+      [thumbnail, templateId],
+    );
+
+    const replay = await publish(ctx.app, apiKey, payload(), idempotencyKey);
+    expect(replay.statusCode).toBe(200);
+    const body = replay.json();
+    expect(body.url).toBe('http://127.0.0.1:5173/t/welcome-email');
+    expect(body.thumbnail_url).toBe(thumbnail);
+    expect((body.thumbnail_url as string).startsWith(ctx.config.publicBaseUrl)).toBe(true);
+  });
+
   it('replays the same Idempotency-Key with 200 and writes no new rows', async () => {
     const idempotencyKey = randomUUID();
     const first = await publish(ctx.app, apiKey, payload(), idempotencyKey);

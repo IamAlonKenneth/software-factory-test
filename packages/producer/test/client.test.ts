@@ -25,7 +25,7 @@ describe('publishTemplate — happy path', () => {
       templateId: '11111111-2222-4333-8444-555555555555',
       slug: 'welcome-email',
       version: 1,
-      url: 'http://127.0.0.1:3000/templates/welcome-email',
+      url: 'http://127.0.0.1:5173/t/welcome-email',
       replayed: false,
       contentHash: 'a'.repeat(64),
       thumbnailUrl: null,

@@ -4,6 +4,7 @@ import { loadConfig } from '../src/app.js';
 const VALID = {
   ADMIN_PASSWORD: 'test-admin-password',
   SESSION_SECRET: 'test-session-secret-not-for-production',
+  WEB_BASE_URL: 'https://gallery.example.com',
 };
 
 describe('loadConfig — credentials fail closed (H2 / ADR 0003 D3)', () => {
@@ -125,5 +126,34 @@ describe('loadConfig — image proxy policy (ADR 0004 D1)', () => {
       loadConfig({ ...VALID, NODE_ENV: 'production', ALLOW_INSECURE_PROXY: 'true' })
         .allowInsecureProxy,
     ).toBe(false);
+  });
+});
+
+describe('loadConfig — WEB_BASE_URL for template page URLs (P3-BUG-5)', () => {
+  it('defaults to the Vite dev server outside production', () => {
+    expect(loadConfig({ ...VALID, WEB_BASE_URL: undefined }).webBaseUrl).toBe(
+      'http://127.0.0.1:5173',
+    );
+  });
+
+  it('is required in production', () => {
+    expect(() =>
+      loadConfig({ ...VALID, WEB_BASE_URL: undefined, NODE_ENV: 'production' }),
+    ).toThrow(/WEB_BASE_URL/);
+  });
+
+  it('strips trailing slashes so `<origin>/t/<slug>` never doubles one', () => {
+    expect(
+      loadConfig({ ...VALID, WEB_BASE_URL: 'https://gallery.example.com/' }).webBaseUrl,
+    ).toBe('https://gallery.example.com');
+  });
+
+  it('refuses a relative or non-http(s) value', () => {
+    expect(() => loadConfig({ ...VALID, WEB_BASE_URL: 'gallery.example.com' })).toThrow(
+      /WEB_BASE_URL/,
+    );
+    expect(() => loadConfig({ ...VALID, WEB_BASE_URL: 'ftp://gallery.example.com' })).toThrow(
+      /WEB_BASE_URL/,
+    );
   });
 });

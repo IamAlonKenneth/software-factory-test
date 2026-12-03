@@ -30,6 +30,11 @@ const result = await publishTemplate({
 // result: { templateId, slug, version, url, replayed, contentHash, thumbnailUrl }
 ```
 
+`url` is the template's public web page, `${WEB_BASE_URL}/t/<slug>` — set
+`WEB_BASE_URL` on the API to the gallery origin. `thumbnailUrl` is a stored asset
+under `PUBLIC_BASE_URL` (the `/media` route); the two are deliberately different
+origins in development and may share one in production.
+
 How it stays safe on a flaky network:
 
 - The SDK derives `Idempotency-Key = sha256(html + "\n" + subject)` — the server's
