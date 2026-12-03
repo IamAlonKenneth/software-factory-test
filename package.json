@@ -9,11 +9,12 @@
     "dev": "bash scripts/dev.sh",
     "db:migrate": "node scripts/migrate.mjs",
     "seed": "tsx scripts/seed.ts",
-    "test": "pnpm --filter api test && pnpm --filter web test",
-    "build": "pnpm --filter api build && pnpm --filter web build",
-    "typecheck": "pnpm --filter api typecheck && pnpm --filter web typecheck"
+    "test": "pnpm --filter api test && pnpm --filter web test && pnpm --filter @template-gallery/producer test",
+    "build": "pnpm --filter api build && pnpm --filter web build && pnpm --filter @template-gallery/producer build",
+    "typecheck": "pnpm --filter api typecheck && pnpm --filter web typecheck && pnpm --filter @template-gallery/producer typecheck"
   },
   "devDependencies": {
+    "@template-gallery/producer": "workspace:*",
     "dotenv": "^16.4.5",
     "pg": "^8.13.1",
     "tsx": "^4.19.2",

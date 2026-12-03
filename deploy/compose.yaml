@@ -1,0 +1,301 @@
+# Template Gallery — production stack (ADR 0004 D5: single VM, Compose, Caddy TLS).
+#
+# Two deployment shapes, selected with a Compose profile. There is no "default"
+# profile on purpose: a bare `docker compose up` starts nothing and fails loudly
+# instead of starting the API against a database that does not exist.
+#
+#   bundled (Postgres + MinIO containers):
+#     docker compose --profile selfhosted up -d
+#
+#   managed (managed Postgres + R2/S3; postgres and minio are NOT created):
+#     docker compose --profile managed up -d
+#
+# All configuration lives in deploy/.env.production (copy from
+# deploy/.env.production.example). No secret is baked into an image: every
+# service receives it through env_file at run time.
+#
+# Pinned tags only. IMAGE_TAG pins our own builds for rollback; set it to the
+# git SHA at release time (see docs/DEPLOY.md "Rollback").
+
+name: template-gallery
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-profiles: &all-profiles ["selfhosted", "managed"]
+
+services:
+  # ---------------------------------------------------------------------------
+  # Edge: TLS termination, HSTS/security headers, compression, /api reverse proxy
+  # and the static SPA. Certificates live in the caddy_data volume.
+  # ---------------------------------------------------------------------------
+  caddy:
+    image: caddy:2.10.0-alpine
+    profiles: *all-profiles
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp" # HTTP/3
+    env_file:
+      - .env.production
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+      - webdist:/srv/www:ro
+    depends_on:
+      api:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+    healthcheck:
+      # Caddy's admin API is bound to localhost inside the container and is not
+      # published; it is the cheapest way to prove the process answers.
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 96M
+        reservations:
+          memory: 32M
+
+  # ---------------------------------------------------------------------------
+  # Static SPA publisher. The image contains the Vite build; on start it copies
+  # dist/ into the shared `webdist` volume that Caddy serves read-only. Keeping
+  # the build out of the Caddy image means a web-only redeploy never restarts
+  # the edge (and its TLS state). The process then idles so the healthcheck can
+  # report "artifact published".
+  # ---------------------------------------------------------------------------
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.web
+    image: template-gallery-web:${IMAGE_TAG:-local}
+    profiles: *all-profiles
+    restart: unless-stopped
+    env_file:
+      - .env.production
+    volumes:
+      - webdist:/srv/www
+    healthcheck:
+      test: ["CMD", "test", "-f", "/srv/www/.published"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 48M
+        reservations:
+          memory: 16M
+
+  # ---------------------------------------------------------------------------
+  # API: Fastify on :3000. Migrations run before the server listens, inside the
+  # same container, so a deploy can never serve against an un-migrated schema.
+  # Not published to the host; only Caddy reaches it over the Compose network.
+  # ---------------------------------------------------------------------------
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.api
+    image: template-gallery-api:${IMAGE_TAG:-local}
+    profiles: *all-profiles
+    restart: unless-stopped
+    env_file:
+      - .env.production
+    expose:
+      - "3000"
+    volumes:
+      # Filesystem storage driver (v1). With STORAGE_DRIVER=s3 this volume is
+      # unused and the bucket is the source of truth.
+      - storage:/data/storage
+    depends_on:
+      # `required: false` keeps the managed profile valid: the service is
+      # skipped when its profile is inactive instead of failing the stack.
+      postgres:
+        condition: service_healthy
+        required: false
+      minio:
+        condition: service_healthy
+        required: false
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/v1/health/live').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 45s
+    stop_grace_period: 30s
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 448M
+        reservations:
+          memory: 192M
+
+  # ---------------------------------------------------------------------------
+  # Thumbnail worker: same code, different entrypoint, the only image with
+  # Chromium. Waits for the API to be healthy so migrations have been applied.
+  # Memory ceiling is the largest in the stack on purpose (Chromium).
+  # ---------------------------------------------------------------------------
+  worker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.worker
+      args:
+        PLAYWRIGHT_VERSION: "1.49.1"
+    image: template-gallery-worker:${IMAGE_TAG:-local}
+    profiles: *all-profiles
+    restart: unless-stopped
+    env_file:
+      - .env.production
+    volumes:
+      - storage:/data/storage
+    depends_on:
+      api:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+        required: false
+    # Chromium needs a real /dev/shm; the Docker default of 64 MB crashes tabs.
+    shm_size: 512mb
+    healthcheck:
+      # No HTTP surface in v1: prove a worker process is alive somewhere in the
+      # container (Compose's init shim is PID 1). A render heartbeat endpoint is
+      # a follow-up (docs/DEPLOY.md, "known gaps").
+      test:
+        [
+          "CMD-SHELL",
+          "for p in /proc/[0-9]*/cmdline; do grep -qa 'worker.js' \"$p\" && exit 0; done; exit 1",
+        ]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    stop_grace_period: 90s
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 768M
+        reservations:
+          memory: 256M
+
+  # ---------------------------------------------------------------------------
+  # Postgres 16 (bundled profile only). Not published to the host.
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16.16-alpine
+    profiles: ["selfhosted"]
+    restart: unless-stopped
+    env_file:
+      - .env.production
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # $$ escapes Compose interpolation; the shell expands it inside the container.
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    shm_size: 128mb
+    stop_grace_period: 60s
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 448M
+        reservations:
+          memory: 256M
+
+  # ---------------------------------------------------------------------------
+  # MinIO (bundled profile only): S3-compatible object storage for the storage
+  # driver swap. Console (:9001) is internal; reach it through an SSH tunnel.
+  #
+  # Registry note: MinIO stopped publishing community images to Docker Hub and
+  # the quay.io repository now requires authentication for anonymous pulls in
+  # some networks. The tag below is the last community release and is pinned;
+  # override MINIO_IMAGE to a verified mirror if your host cannot pull it
+  # (docs/DEPLOY.md, "MinIO image availability").
+  # ---------------------------------------------------------------------------
+  minio:
+    image: ${MINIO_IMAGE:-quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z}
+    profiles: ["selfhosted"]
+    restart: unless-stopped
+    # Explicit `minio` first arg: the entrypoint only injects it for flags, so
+    # naming the binary keeps this correct across image revisions.
+    command: ["minio", "server", "/data", "--console-address", ":9001"]
+    env_file:
+      - .env.production
+    volumes:
+      - minio:/data
+    expose:
+      - "9000"
+      - "9001"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/live || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 192M
+        reservations:
+          memory: 64M
+
+volumes:
+  pgdata: {}
+  minio: {}
+  storage: {}
+  webdist: {}
+  caddy_data: {}
+  caddy_config: {}

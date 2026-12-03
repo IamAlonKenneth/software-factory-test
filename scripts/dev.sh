@@ -77,4 +77,14 @@ else
   echo "Templates already present (${TEMPLATE_COUNT}); skipping seed."
 fi
 
-exec pnpm --parallel --filter api --filter web run dev
+if [ "${THUMBNAILS:-off}" = "on" ]; then
+  echo "THUMBNAILS=on — starting the thumbnail worker (needs Playwright's Chromium locally)."
+  pnpm --filter api run worker &
+  WORKER_PID=$!
+  trap 'kill "$WORKER_PID" 2>/dev/null || true' EXIT INT TERM
+else
+  echo "THUMBNAILS=off — not starting the thumbnail worker."
+fi
+
+# Not `exec`: the trap above must survive long enough to stop the worker.
+pnpm --parallel --filter api --filter web run dev

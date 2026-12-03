@@ -1,0 +1,209 @@
+name: CI
+
+# Runs on every push and pull request:
+#   test          — install, migrate, unit/integration tests, build
+#   audit         — production dependency audit (high/critical fail the build)
+#   deploy-config — static validation of the deploy artifacts (no daemon needed
+#                   to validate; `docker compose config` and `caddy validate`)
+#
+# NOTE: the audit job is expected to be red until the Fastify 4 -> 5 upgrade
+# lands (ADR 0004 D2). That is the gate working: do not add --ignore to it.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # CI-only credentials. They are deliberately distinct from .env.example so the
+  # API's "published credential" guard (ADR 0003 D3) never fires here, and they
+  # are not secrets: they exist only inside this ephemeral job.
+  ADMIN_PASSWORD: ci-admin-password-not-a-real-secret
+  SESSION_SECRET: ci-session-secret-not-a-real-secret-000000
+  NODE_ENV: test
+  THUMBNAILS: "off"
+
+jobs:
+  test:
+    name: test + build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16.16-alpine
+        env:
+          POSTGRES_USER: template_app
+          POSTGRES_PASSWORD: ci_postgres_password
+          POSTGRES_DB: template_gallery
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U template_app -d template_gallery"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      # `pnpm db:migrate` and the API read DATABASE_URL. dotenv never overrides
+      # an exported variable, so these win over any .env file in the repo.
+      DATABASE_URL: postgres://template_app:ci_postgres_password@127.0.0.1:5432/template_gallery
+      # The test suite truncates this database. testDb.ts creates it on demand
+      # (the service-container role is a superuser, so it has CREATEDB) and
+      # aborts if it ever resolves to the same DSN as DATABASE_URL.
+      TEST_DATABASE_URL: postgres://template_app:ci_postgres_password@127.0.0.1:5432/template_gallery_test
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pnpm (version from packageManager)
+        uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.12"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Apply migrations
+        run: pnpm db:migrate
+
+      - name: Test
+        run: pnpm test
+
+      - name: Build
+        run: pnpm build
+
+      - name: Upload build output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ github.sha }}
+          path: |
+            api/dist
+            web/dist
+          retention-days: 3
+          if-no-files-found: warn
+
+  audit:
+    name: audit (production tree)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pnpm (version from packageManager)
+        uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.12"
+          cache: pnpm
+
+      # --prod limits the audit to the dependency tree that ships in the image;
+      # --audit-level=high fails the job on high and critical advisories only.
+      - name: pnpm audit --prod
+        run: pnpm audit --prod --audit-level=high
+
+  deploy-config:
+    name: deploy artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Shell syntax (bash -n)
+        run: |
+          set -euo pipefail
+          for script in deploy/backup.sh deploy/restore.sh deploy/publish-web.sh; do
+            bash -n "$script"
+            echo "bash -n OK: $script"
+          done
+
+      - name: Shellcheck (real errors only)
+        run: |
+          set -euo pipefail
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck --severity=error deploy/backup.sh deploy/restore.sh deploy/publish-web.sh
+          else
+            echo "shellcheck not installed on this runner; skipped"
+          fi
+
+      # `docker compose config` needs an env_file on disk to render; the example
+      # file is the documented template and contains no secrets.
+      - name: Prepare compose environment
+        run: cp deploy/.env.production.example deploy/.env.production
+
+      - name: Validate bundled profile
+        run: docker compose -f deploy/compose.yaml --env-file deploy/.env.production --profile selfhosted config --quiet
+
+      - name: Validate managed profile (no local postgres/minio)
+        run: |
+          set -euo pipefail
+          services=$(docker compose -f deploy/compose.yaml --env-file deploy/.env.production --profile managed config --services | sort | tr '\n' ' ')
+          echo "managed services: $services"
+          for forbidden in postgres minio; do
+            if printf '%s' "$services" | grep -qw "$forbidden"; then
+              echo "::error::--profile managed must not include $forbidden"
+              exit 1
+            fi
+          done
+
+      - name: Validate Caddyfile
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -e SITE_ADDRESS=gallery.example.com \
+            -e ACME_EMAIL=ops@example.com \
+            -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            caddy:2.10.0-alpine \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
+      - name: Validate Dockerfiles (pinned bases, required directives)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          failures = []
+          for name, required in (
+              ("Dockerfile.api", ("USER app", "HEALTHCHECK", "NODE_ENV=production")),
+              ("Dockerfile.worker", ("USER pwuser", "HEALTHCHECK", "playwright")),
+              ("Dockerfile.web", ("HEALTHCHECK", "publish-web")),
+          ):
+              path = pathlib.Path("deploy") / name
+              text = path.read_text(encoding="utf-8")
+              for needle in required:
+                  if needle not in text:
+                      failures.append(f"{name}: missing {needle!r}")
+              for image in re.findall(r"^FROM\s+(\S+)", text, re.MULTILINE):
+                  if image.endswith(":latest"):
+                      failures.append(f"{name}: floating tag {image}")
+                  if ":" not in image and "@" not in image:
+                      failures.append(f"{name}: unpinned base {image}")
+              print(f"{name}: {len(text.splitlines())} lines, bases pinned")
+          if failures:
+              print("\n".join(failures), file=sys.stderr)
+              sys.exit(1)
+          PY

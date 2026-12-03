@@ -1,0 +1,15 @@
+# One-off override: publish Postgres on loopback only, for `pnpm seed`, backup
+# and restore runs, and administrative psql work from the host.
+#
+#   docker compose -f deploy/compose.yaml -f deploy/compose.seed.yaml \
+#     --profile selfhosted up -d postgres
+#   DATABASE_URL='postgres://template_app:<pw>@127.0.0.1:5432/template_gallery' pnpm seed
+#   docker compose -f deploy/compose.yaml -f deploy/compose.seed.yaml \
+#     --profile selfhosted stop postgres   # closes the port; keep the volume
+#
+# Never leave this profile active: the database would be reachable from
+# anything that can route to the host's loopback namespace.
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:5432:5432"

@@ -1,0 +1,51 @@
+# syntax=docker/dockerfile:1.7
+#
+# Static SPA image. Stage 1 builds the Vite bundle; stage 2 is a ~10 MB Alpine
+# image whose only job is to publish that bundle into the shared `webdist`
+# volume Caddy serves. Build from the repository root:
+#
+#   docker build -f deploy/Dockerfile.web -t template-gallery-web:<tag> .
+
+ARG NODE_VERSION=22.12
+ARG PNPM_VERSION=12.15.0
+
+FROM node:${NODE_VERSION}-alpine AS build
+ARG PNPM_VERSION
+ENV PNPM_HOME=/pnpm \
+    PATH=/pnpm:$PATH \
+    CI=true
+RUN corepack enable && corepack prepare "pnpm@${PNPM_VERSION}" --activate
+WORKDIR /app
+
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY api/package.json api/
+COPY web/package.json web/
+RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
+    pnpm install --frozen-lockfile --filter web
+
+COPY web ./web
+# `pnpm --filter web build` runs `tsc --noEmit && vite build` and fails the
+# image on a type error, which is the behaviour we want at deploy time too.
+RUN pnpm --filter web build \
+ && test -f /app/web/dist/index.html
+
+# ---------------------------------------------------------------------------
+FROM alpine:3.21 AS runtime
+LABEL org.opencontainers.image.title="template-gallery-web" \
+      org.opencontainers.image.description="Template Gallery SPA publisher" \
+      org.opencontainers.image.licenses="UNLICENSED"
+
+RUN addgroup -S -g 1001 publish \
+ && adduser -S -u 1001 -G publish publish \
+ && mkdir -p /srv/www \
+ && chown -R publish:publish /srv/www
+
+COPY --from=build --chown=publish:publish /app/web/dist /srv/www-src
+COPY deploy/publish-web.sh /usr/local/bin/publish-web
+RUN chmod 0555 /usr/local/bin/publish-web
+
+USER publish
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD ["test", "-f", "/srv/www/.published"]
+
+CMD ["/usr/local/bin/publish-web"]

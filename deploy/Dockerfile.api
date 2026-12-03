@@ -1,0 +1,101 @@
+# syntax=docker/dockerfile:1.7
+#
+# Production image for the Fastify API. No Chromium: thumbnails are worker-only
+# (ADR 0004 D3). Build from the repository root:
+#
+#   docker build -f deploy/Dockerfile.api -t template-gallery-api:<tag> .
+#
+# Final layer contains production dependencies only, runs as a non-root user,
+# and applies migrations immediately before the server starts listening.
+
+ARG NODE_VERSION=22.12
+ARG PNPM_VERSION=12.15.0
+
+# ---------------------------------------------------------------------------
+# deps: full workspace dependency tree, needed to run tsc during build
+# ---------------------------------------------------------------------------
+FROM node:${NODE_VERSION}-alpine AS deps
+ARG PNPM_VERSION
+ENV PNPM_HOME=/pnpm \
+    PATH=/pnpm:$PATH \
+    CI=true
+RUN corepack enable && corepack prepare "pnpm@${PNPM_VERSION}" --activate
+WORKDIR /app
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY api/package.json api/
+COPY web/package.json web/
+RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
+    pnpm install --frozen-lockfile
+
+# ---------------------------------------------------------------------------
+# build: API only (web is built by Dockerfile.web)
+# ---------------------------------------------------------------------------
+FROM deps AS build
+COPY api ./api
+COPY scripts ./scripts
+RUN pnpm --filter api build
+
+# ---------------------------------------------------------------------------
+# prod-deps: a second, throwaway resolution containing only api production deps
+# ---------------------------------------------------------------------------
+FROM node:${NODE_VERSION}-alpine AS prod-deps
+ARG PNPM_VERSION
+ENV PNPM_HOME=/pnpm \
+    PATH=/pnpm:$PATH \
+    CI=true
+RUN corepack enable && corepack prepare "pnpm@${PNPM_VERSION}" --activate
+WORKDIR /app
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY api/package.json api/
+COPY web/package.json web/
+RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
+    pnpm install --frozen-lockfile --prod --filter api
+
+# ---------------------------------------------------------------------------
+# runtime
+# ---------------------------------------------------------------------------
+FROM node:${NODE_VERSION}-alpine AS runtime
+LABEL org.opencontainers.image.title="template-gallery-api" \
+      org.opencontainers.image.description="Template Gallery API (Fastify)" \
+      org.opencontainers.image.licenses="UNLICENSED"
+
+ENV NODE_ENV=production \
+    HOST=0.0.0.0 \
+    PORT=3000 \
+    STORAGE_DIR=/data/storage
+
+WORKDIR /app
+
+# tini reaps zombies and forwards SIGTERM so Fastify's graceful shutdown runs.
+RUN apk add --no-cache tini \
+ && addgroup -S -g 1001 app \
+ && adduser -S -u 1001 -G app app \
+ && mkdir -p /data/storage \
+ && chown -R app:app /data/storage /app
+
+# Production dependency tree (pnpm's virtual store + per-package symlinks).
+COPY --from=prod-deps --chown=app:app /app/node_modules ./node_modules
+COPY --from=prod-deps --chown=app:app /app/api/node_modules ./api/node_modules
+COPY --from=prod-deps --chown=app:app /app/package.json ./package.json
+COPY --from=prod-deps --chown=app:app /app/api/package.json ./api/package.json
+
+COPY --from=build --chown=app:app /app/api/dist ./api/dist
+COPY --chown=app:app api/migrations ./api/migrations
+
+# scripts/migrate.mjs resolves its root as "parent of the script directory" and
+# imports pg/dotenv as bare specifiers. Placing the same file at api/migrate.mjs
+# gives it root=/app, /app/api/migrations, and /app/api/node_modules — all three
+# correct — without editing the script or shipping devDependencies.
+COPY --from=build --chown=app:app /app/scripts/migrate.mjs ./api/migrate.mjs
+
+USER app
+EXPOSE 3000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/v1/health/live').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
+ENTRYPOINT ["/sbin/tini", "--"]
+# Migrations are idempotent (schema_migrations + checksums) and must succeed
+# before the listener opens. A failed migration exits non-zero and the container
+# is restarted by Compose instead of serving a half-migrated schema.
+CMD ["sh", "-c", "node api/migrate.mjs && exec node api/dist/server.js"]

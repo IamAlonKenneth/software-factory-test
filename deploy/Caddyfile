@@ -1,0 +1,118 @@
+# Template Gallery — edge config.
+#
+#   SITE_ADDRESS=gallery.example.com   -> automatic HTTPS (ACME/Let's Encrypt)
+#   SITE_ADDRESS=https://gallery.example.com  -> same, explicit scheme
+#   SITE_ADDRESS=:80                   -> plain HTTP, for a local smoke test only
+#
+# Caddy is the only container that publishes 80/443. Postgres, MinIO and the API
+# are reachable only on the Compose network, so the edge is the single trust
+# boundary.
+#
+# ## TRUST_PROXY — required application change
+#
+# Caddy forwards the client address as `X-Forwarded-For` and the original scheme
+# as `X-Forwarded-Proto` (it strips any client-supplied values first, because no
+# trusted upstream is configured). Fastify ignores those headers until
+# `trustProxy` is enabled. Without it, `request.ip` inside the API is Caddy's
+# container IP, which means:
+#
+#   * `POST /api/v1/auth/login` rate limiting (5 failures / 15 min, per IP) turns
+#     into one global bucket for every client — one attacker locks the admin out;
+#   * `admin_session.ip_hash` records the proxy address, so the audit trail is
+#     useless;
+#   * request logs attribute every call to the proxy.
+#
+# The app has no such setting today (`api/src/app.ts`, `FastifyServerOptions`
+# block, ~line 159). It must gain `trustProxy: true` — safe here only because the
+# API is not published to the host and Caddy is the only peer — read from the
+# environment so the fs/S3 and local dev setups stay unchanged. Until that ships,
+# deploy with the API exposed only to Caddy and treat rate limiting as global.
+# See docs/DEPLOY.md "Required follow-up: trusted proxy".
+{
+	email {$ACME_EMAIL}
+	# Admin API stays inside the container network namespace: Caddy's own
+	# healthcheck uses it, nothing else can reach it.
+	admin localhost:2019
+	# No `trusted_proxies`: Caddy is the edge. If a cloud load balancer is put in
+	# front later, add its CIDR here or X-Forwarded-For is appended, not replaced.
+	servers {
+		protocols h1 h2 h3
+	}
+}
+
+{$SITE_ADDRESS} {
+	encode zstd gzip
+
+	# --- API -----------------------------------------------------------------
+	# The API sends its own security headers (helmet) and its own HSTS in
+	# production; the SPA headers below are deliberately scoped to the static
+	# handler so responses never carry duplicates.
+	handle /api/* {
+		reverse_proxy api:3000 {
+			# Caddy sets X-Forwarded-For (appended) and X-Forwarded-Proto.
+			# X-Real-IP is added for log correlation and future middleware.
+			header_up X-Real-IP {http.request.remote_host}
+			# Active health check: pull the upstream out of rotation on a
+			# failed liveness probe, put it back when it recovers.
+			health_uri /api/v1/health/live
+			health_interval 30s
+			health_timeout 5s
+		}
+	}
+
+	# Container/platform health endpoint, independent of the API.
+	handle /healthz {
+		respond "ok" 200
+	}
+
+	# --- SPA -----------------------------------------------------------------
+	handle {
+		root * /srv/www
+
+		header {
+			# Keep in sync with web/public/_headers and web/vite.config.ts.
+			Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+			X-Content-Type-Options "nosniff"
+			X-Frame-Options "DENY"
+			Referrer-Policy "no-referrer"
+			Strict-Transport-Security "max-age=15552000; includeSubDomains"
+			# We advertise nothing about the server.
+			-Server
+		}
+
+		# Vite emits content-hashed filenames under /assets — immutable forever.
+		@immutable path /assets/*
+		header @immutable Cache-Control "public, max-age=31536000, immutable"
+
+		# The shell must be revalidated so a deploy is picked up immediately.
+		@shell path / /index.html
+		header @shell Cache-Control "no-cache"
+
+		# SPA history fallback: unknown paths render the app shell, not a 404.
+		try_files {path} /index.html
+		file_server
+	}
+
+	log {
+		output stdout
+		format json
+		# Health probes would otherwise dominate the log volume.
+		level INFO
+	}
+}
+
+# -----------------------------------------------------------------------------
+# Local smoke test without DNS/TLS (do not use in production):
+#
+# {
+#   auto_https off
+#   admin localhost:2019
+# }
+# :8080 {
+#   encode gzip
+#   handle /api/* { reverse_proxy api:3000 }
+#   handle { root * /srv/www
+#            try_files {path} /index.html
+#            file_server }
+# }
+# -----------------------------------------------------------------------------

@@ -1,0 +1,59 @@
+# syntax=docker/dockerfile:1.7
+#
+# Thumbnail worker: the only image that carries Chromium (ADR 0004 D3).
+# Same source tree as the API, different entrypoint, plus Playwright's system
+# dependencies and browser bundle. Build from the repository root:
+#
+#   docker build -f deploy/Dockerfile.worker -t template-gallery-worker:<tag> .
+#
+# Base image choice: mcr.microsoft.com/playwright already contains Chromium and
+# every shared library it needs, so the build never depends on a browser
+# download at image-build time. Keep PLAYWRIGHT_VERSION in lockstep with the
+# `playwright` version resolved in pnpm-lock.yaml; a mismatch fails at runtime
+# with "Executable doesn't exist", not at build time.
+#
+# Size and memory: expect ~1.5-2 GB and a 768 MB container limit (Compose).
+# Chromium is the dominant cost; this image is deliberately NOT used for the API.
+
+ARG PLAYWRIGHT_VERSION=1.49.1
+FROM mcr.microsoft.com/playwright:v${PLAYWRIGHT_VERSION}-noble AS base
+
+ARG PNPM_VERSION=12.15.0
+ENV PNPM_HOME=/pnpm \
+    PATH=/pnpm:$PATH \
+    CI=true \
+    NODE_ENV=production \
+    STORAGE_DIR=/data/storage \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
+RUN corepack enable && corepack prepare "pnpm@${PNPM_VERSION}" --activate
+WORKDIR /app
+
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY api/package.json api/
+COPY web/package.json web/
+
+# Full dependency tree on purpose: the worker's Playwright binding may live in
+# devDependencies (it must not be a dependency of the API image), and the image
+# is dominated by Chromium anyway. Do not "optimise" this to --prod without
+# moving playwright into api dependencies first.
+RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
+    pnpm install --frozen-lockfile
+
+COPY api ./api
+COPY scripts ./scripts
+RUN pnpm --filter api build \
+ && mkdir -p /data/storage \
+ && chown -R pwuser:pwuser /data/storage /app
+
+USER pwuser
+
+# worker.js is produced by the thumbnail-worker work order. Until that lands,
+# `pnpm --filter api build` succeeds but the container exits immediately with
+# MODULE_NOT_FOUND — by design, so a missing worker is visible, not silent.
+# Scan every process, not PID 1: Compose runs this container with `init: true`,
+# so PID 1 is docker-init and the worker is a child of it.
+HEALTHCHECK --interval=60s --timeout=5s --start-period=60s --retries=3 \
+  CMD ["sh", "-c", "for p in /proc/[0-9]*/cmdline; do grep -qa 'worker.js' \"$p\" && exit 0; done; exit 1"]
+
+CMD ["node", "api/dist/worker.js"]

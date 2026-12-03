@@ -1,0 +1,469 @@
+# Deploying Template Gallery
+
+Operator runbook for the single-VM Compose deployment (ADR 0004 D5). Everything
+here is written for a host that has a Docker daemon; the repository's CI host does
+not, which is why the artifacts are validated statically in CI instead.
+
+- Topology: Caddy (TLS) → SPA + Fastify API → Postgres 16 / MinIO or managed
+  Postgres + R2. One VM, no HA, no Kubernetes.
+- Compose file: [`deploy/compose.yaml`](../deploy/compose.yaml)
+- Environment template: [`deploy/.env.production.example`](../deploy/.env.production.example)
+
+## Services and ports
+
+| Service | Image | Container port | Host port | Notes |
+|---|---|---|---|---|
+| `caddy` | `caddy:2.10.0-alpine` | 80, 443, 443/udp | **80, 443, 443/udp** | Only published service. Terminates TLS, serves the SPA, proxies `/api/*`. |
+| `web` | built from `Dockerfile.web` | — | none | Publishes the Vite build into the `webdist` volume, then idles. |
+| `api` | built from `Dockerfile.api` | 3000 | none | Migrates, then serves. Reached only by Caddy. |
+| `worker` | built from `Dockerfile.worker` | — | none | Only image with Chromium. Idle while `THUMBNAILS=off`. |
+| `postgres` | `postgres:16.16-alpine` | 5432 | none | `selfhosted` profile only. |
+| `minio` | `minio/minio:RELEASE.2025-09-07T16-13-09Z` (quay.io) | 9000, 9001 | none | `selfhosted` profile only. |
+
+Volumes: `pgdata`, `minio`, `storage` (fs assets), `webdist` (built SPA),
+`caddy_data` (certificates), `caddy_config`.
+
+## Prerequisites
+
+- A Linux VM with a Docker daemon (Docker 27+ / Compose v2.24+ — `required: false`
+  on `depends_on` needs Compose 2.20+). 2 vCPU / 2 GB is the documented baseline;
+  4 GB if you enable thumbnails (`THUMBNAILS=on`), because Chromium is the largest
+  memory consumer in the stack.
+- A DNS `A`/`AAAA` record for `SITE_ADDRESS` pointing at the VM.
+- Inbound 80 and 443 open (80 is required for the ACME HTTP challenge and for
+  the HTTP→HTTPS redirect). Nothing else needs to be public.
+- Outbound HTTPS for image pulls and ACME.
+- The repository checked out on the host (image builds run from the repo root).
+
+## Files you will touch
+
+| File | Committed? | Purpose |
+|---|---|---|
+| `deploy/.env.production` | **never** | Real secrets. `chmod 600`. |
+| `deploy/.env.production.example` | yes | Template, empty secrets. |
+| `deploy/Caddyfile` | yes | Edge config (TLS, headers, proxying). |
+| `deploy/backup.sh`, `deploy/restore.sh` | yes | Backup/restore. |
+| `deploy/compose.seed.yaml` | yes | Loopback-only Postgres port for one-off seeding/psql. |
+
+---
+
+## First deploy (bundled Postgres + MinIO)
+
+```bash
+# 1. Get the code
+git clone <repo> /srv/template-gallery && cd /srv/template-gallery
+git checkout <release-tag-or-sha>
+
+# 2. Configuration
+cp deploy/.env.production.example deploy/.env.production
+chmod 600 deploy/.env.production
+```
+
+Edit `deploy/.env.production` and set at minimum:
+
+```bash
+# required, generate each with: openssl rand -hex 32
+SESSION_SECRET=<openssl rand -hex 32>
+ADMIN_PASSWORD=<a unique password, 12+ chars>
+POSTGRES_PASSWORD=<openssl rand -hex 32>
+MINIO_ROOT_PASSWORD=<openssl rand -hex 32>
+
+# required, environment-specific
+SITE_ADDRESS=gallery.example.com
+ACME_EMAIL=ops@example.com
+DATABASE_URL=postgres://template_app:<POSTGRES_PASSWORD>@postgres:5432/template_gallery
+IMAGE_TAG=<git sha of this release>
+```
+
+The `DATABASE_URL` password must match `POSTGRES_PASSWORD` (URL-encode reserved
+characters). `POSTGRES_*` only seeds the database on **first** boot — changing the
+password later requires `ALTER ROLE` (see [Rotation](#rotating-secrets)).
+
+```bash
+# 3. Build (pulls pinned bases)
+docker compose -f deploy/compose.yaml --env-file deploy/.env.production \
+  --profile selfhosted build --pull
+
+# 4. Start everything. Compose orders it: postgres healthy -> api migrates and
+#    becomes healthy -> worker and caddy start.
+docker compose -f deploy/compose.yaml --env-file deploy/.env.production \
+  --profile selfhosted up -d
+
+# 5. Watch the first boot
+docker compose -f deploy/compose.yaml logs -f api
+```
+
+Note: `--env-file deploy/.env.production` is required for Compose *interpolation*
+(`IMAGE_TAG`, `SITE_ADDRESS`); services also receive the same file through
+`env_file:` at run time. A bare `docker compose up` with no `--profile` starts
+nothing on purpose — there is no default profile.
+
+Migrations run inside the `api` container on every start: `node api/migrate.mjs`
+then `exec node api/dist/server.js`. They are idempotent and checksum-guarded
+(`schema_migrations`); a failed migration exits non-zero and the container
+restarts instead of serving a half-migrated schema.
+
+### Seed once
+
+The seed script (`pnpm seed`) needs `tsx`, which is a dev dependency and
+deliberately absent from the API image. Run it from the checkout against a
+temporary loopback port:
+
+```bash
+# publish postgres on 127.0.0.1 only
+docker compose -f deploy/compose.yaml -f deploy/compose.seed.yaml \
+  --env-file deploy/.env.production --profile selfhosted up -d postgres
+
+# from the repo root, with the host-side DSN
+pnpm install --frozen-lockfile
+DATABASE_URL='postgres://template_app:<POSTGRES_PASSWORD>@127.0.0.1:5432/template_gallery' pnpm seed
+
+# close the port again (volume and data stay)
+docker compose -f deploy/compose.yaml -f deploy/compose.seed.yaml \
+  --env-file deploy/.env.production --profile selfhosted stop postgres
+```
+
+Run it **once**. `scripts/dev.sh` skips seeding when `email_template` already has
+rows; there is no separate guard in `pnpm seed`, so a second run duplicates data.
+
+### Post-deploy verification
+
+```bash
+# liveness + readiness (readiness pings DB and object storage)
+curl -fsS https://gallery.example.com/api/v1/health/live
+curl -fsS https://gallery.example.com/api/v1/health | jq .
+
+# TLS + HSTS + SPA headers
+curl -sSI https://gallery.example.com | grep -iE 'strict-transport|content-security|x-frame|cache-control'
+curl -sSI https://gallery.example.com/assets/ | head -5   # immutable caching
+
+# API reachable through Caddy, and the SPA shell is served for an unknown route
+curl -fsS https://gallery.example.com/api/v1/templates?limit=1 | jq '.data | length'
+curl -fsS https://gallery.example.com/does-not-exist | grep -q '<div id="root">'
+
+# containers and health
+docker compose -f deploy/compose.yaml ps
+```
+
+Then, in a browser: log in at `https://gallery.example.com/` with
+`ADMIN_PASSWORD`, mint an agent API key (Admin → Keys), and publish a template
+with the curl example in the architecture spec §13.2.
+
+---
+
+## Managed services (`--profile managed`)
+
+The managed profile starts `caddy`, `web`, `api`, `worker` and **not**
+`postgres`/`minio` — the `depends_on: required: false` entries are skipped when
+their profile is inactive.
+
+```bash
+# in deploy/.env.production
+DATABASE_URL=postgres://user:pass@db.provider.example:5432/template_gallery?sslmode=require
+STORAGE_DRIVER=s3
+S3_ENDPOINT=https://<account>.r2.cloudflarestorage.com
+S3_BUCKET=tg-assets-prod
+S3_ACCESS_KEY_ID=...
+S3_SECRET_ACCESS_KEY=...
+CDN_BASE_URL=https://cdn.example.com
+
+docker compose -f deploy/compose.yaml --env-file deploy/.env.production \
+  --profile managed up -d
+```
+
+Migrations still run at API start; the managed database needs a role that can
+`CREATE TABLE`/`CREATE INDEX` on first deploy. The S3 storage driver is a stub in
+the current tree (see [Known gaps](#known-gaps)); do not flip `STORAGE_DRIVER=s3`
+until the driver lands.
+
+## Configuration reference
+
+| Variable | Required | Notes |
+|---|---|---|
+| `SITE_ADDRESS` | yes | Hostname Caddy requests a certificate for. `:80` only for local smoke tests. |
+| `ACME_EMAIL` | recommended | ACME contact address. |
+| `IMAGE_TAG` | yes | Pin for our images; used for rollback. |
+| `DATABASE_URL` | yes | `postgres:5432` for bundled; provider DSN for managed. |
+| `POSTGRES_USER/PASSWORD/DB` | bundled | Seed the container on first boot only. |
+| `ADMIN_PASSWORD` | yes | ≥ 12 chars; the app refuses shipped/missing values. |
+| `SESSION_SECRET` | yes | Signs the admin cookie; ≥ 12 chars, 32 random bytes. |
+| `NODE_ENV` | yes | `production` (enables HSTS + `Secure`/`__Host-` cookies). |
+| `HOST` / `PORT` | yes | `0.0.0.0` / `3000` in containers. |
+| `STORAGE_DRIVER` / `STORAGE_DIR` | yes | `fs` + `/data/storage` for v1. |
+| `PUBLIC_BASE_URL` | yes | Public origin for fs-served assets. |
+| `THUMBNAILS` | yes | `off` unless the worker has memory headroom. |
+| `S3_*`, `CDN_BASE_URL`, `WORKER_POLL_MS` | s3 | Reserved for the S3 driver + worker. |
+| `MINIO_ROOT_USER/PASSWORD` | bundled | MinIO admin credentials. |
+| `BACKUP_ROOT`, `BACKUP_S3_URL`, `RETENTION_*` | backups | Read by the scripts, not by containers. |
+
+## Required follow-up: trusted proxy (`api/src/app.ts`)
+
+`deploy/Caddyfile` sets `X-Forwarded-For`/`X-Forwarded-Proto`, but Fastify ignores
+them until `trustProxy` is enabled in `api/src/app.ts` (the
+`FastifyServerOptions` object, ~line 159). This is an application change, outside
+this work order. Impact until it lands:
+
+- `request.ip` is Caddy's container address, so the login throttle (5 failures /
+  15 min, per IP) is one global bucket — one attacker can lock the admin out.
+- `admin_session.ip_hash` records the proxy, making the audit trail useless.
+- Request logs attribute all traffic to the proxy.
+
+The fix is a single option: `trustProxy: true` (safe because the API port is not
+published and Caddy is its only peer), ideally driven by `TRUST_PROXY` so local
+development is unchanged. `deploy/.env.production.example` already carries
+`TRUST_PROXY=true`, which is inert until the option exists.
+
+## Known gaps
+
+| Gap | Impact | Owner |
+|---|---|---|
+| `S3Storage` is a stub (`api/src/storage/index.ts`) | `STORAGE_DRIVER=s3` fails every write; MinIO/R2 cannot be used yet | S3 + worker work order |
+| `api/dist/worker.js` does not exist yet | the worker container exits with `MODULE_NOT_FOUND` until the worker lands; the API and gallery are unaffected (`THUMBNAILS=off`) | S3 + worker work order |
+| `trustProxy` missing | see above | API change |
+| CI `audit` job is red on Fastify 4 advisories | expected until the Fastify 5 upgrade (ADR 0004 D2) lands | dependency upgrade work order |
+| MinIO image registry churn | MinIO stopped publishing community images to Docker Hub; the pinned tag lives on `quay.io` and some networks get 401 for anonymous pulls. Override `MINIO_IMAGE` with a verified mirror, or use the managed profile. | ops |
+| Worker healthcheck is process-based | it proves the process exists, not that renders succeed; add a heartbeat endpoint when the worker lands | S3 + worker work order |
+
+---
+
+## Operating
+
+```bash
+# status
+docker compose -f deploy/compose.yaml ps
+
+# logs (JSON lines; jq for structure)
+docker compose -f deploy/compose.yaml logs -f --since 15m api
+docker compose -f deploy/compose.yaml logs --tail 200 caddy
+
+# restart one service (config change)
+docker compose -f deploy/compose.yaml --env-file deploy/.env.production \
+  --profile selfhosted up -d --force-recreate api
+
+# shell / psql inside the stack
+docker compose -f deploy/compose.yaml exec api sh
+docker compose -f deploy/compose.yaml exec postgres \
+  psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c '\dt'
+
+# MinIO console without exposing port 9001
+ssh -N -L 9001:127.0.0.1:9001 <operator>@<vm>
+# then browse http://127.0.0.1:9001
+```
+
+The API logs are structured (`pino`) with `request_id`, `method`, `path`,
+`status`, `duration_ms`; API key values are redacted at the logger.
+
+## Backups
+
+`deploy/backup.sh` writes a timestamped set to `BACKUP_ROOT`:
+
+```
+$BACKUP_ROOT/<UTC timestamp>/db.dump        pg_dump -Fc (custom format)
+$BACKUP_ROOT/<UTC timestamp>/storage.tar.gz fs storage snapshot (if non-empty)
+$BACKUP_ROOT/<UTC timestamp>/rowcounts.tsv  counts for the five core tables
+$BACKUP_ROOT/<UTC timestamp>/manifest.env   metadata used by --verify
+$BACKUP_ROOT/<UTC timestamp>/SHA256SUMS
+```
+
+Daily sets are pruned to `RETENTION_DAILY` (7), Sunday sets are hard-linked into
+`weekly/` and pruned to `RETENTION_WEEKLY` (4). If `BACKUP_S3_URL` is set and the
+`aws` CLI exists, each set is also copied off-host — do that: local-only backups
+die with the VM.
+
+The bundled Postgres is not published to the host, and the script needs `psql`
+plus the storage volume, so the supported invocation publishes the database on
+loopback for the duration of the run (`compose.seed.yaml`), then closes it:
+
+```bash
+cd /srv/template-gallery
+set -a && . deploy/.env.production && set +a
+
+COMPOSE="docker compose -f deploy/compose.yaml -f deploy/compose.seed.yaml \
+  --env-file deploy/.env.production --profile selfhosted"
+
+$COMPOSE up -d postgres      # adds 127.0.0.1:5432 only
+
+BACKUP_ROOT=/var/backups/template-gallery \
+DATABASE_URL="postgres://template_app:${POSTGRES_PASSWORD}@127.0.0.1:5432/${POSTGRES_DB}" \
+STORAGE_DIR="$(docker volume inspect template-gallery_storage -f '{{.Mountpoint}}')" \
+  ./deploy/backup.sh
+
+$COMPOSE stop postgres       # closes the port; data stays
+```
+
+Rediscovering the storage path: `docker volume inspect template-gallery_storage
+-f '{{.Mountpoint}}'` (usually `/var/lib/docker/volumes/template-gallery_storage/_data`).
+
+Nightly cron on the VM (`/etc/cron.d/template-gallery-backup`), wrapping the same
+sequence so the port is only open while the dump runs:
+
+```cron
+# m h dom mon dow user command
+15 2 * * * root cd /srv/template-gallery && set -a && . deploy/.env.production && set +a && \
+  C="docker compose -f deploy/compose.yaml -f deploy/compose.seed.yaml --env-file deploy/.env.production --profile selfhosted" && \
+  $C up -d postgres && \
+  BACKUP_ROOT=/var/backups/template-gallery \
+  STORAGE_DIR="$(docker volume inspect template-gallery_storage -f '{{.Mountpoint}}')" \
+  DATABASE_URL="postgres://template_app:${POSTGRES_PASSWORD}@127.0.0.1:5432/${POSTGRES_DB}" \
+  ./deploy/backup.sh >>/var/log/tg-backup.log 2>&1 ; \
+  $C stop postgres
+```
+
+Fallback if you cannot publish the port (manual, no manifest/verify):
+
+```bash
+docker compose -f deploy/compose.yaml exec -T postgres \
+  pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB" > /var/backups/tg-$(date -u +%Y%m%dT%H%M%SZ).dump
+```
+
+### Verify a backup (quarterly drill, ≤ 2 h)
+
+`--verify` restores into a scratch database (`tg_verify_*`), compares row counts
+against the manifest, checks the storage archive, then drops the scratch database.
+It never touches the live database — but it needs a role with `CREATEDB`:
+
+```bash
+# same loopback window as the backup
+COMPOSE="docker compose -f deploy/compose.yaml -f deploy/compose.seed.yaml \
+  --env-file deploy/.env.production --profile selfhosted"
+$COMPOSE up -d postgres
+
+BACKUP_ROOT=/var/backups/template-gallery \
+DATABASE_URL="postgres://template_app:${POSTGRES_PASSWORD}@127.0.0.1:5432/${POSTGRES_DB}" \
+  ./deploy/backup.sh --verify
+# or a specific set:
+  ./deploy/backup.sh --verify /var/backups/template-gallery/20261203T021500Z
+
+$COMPOSE stop postgres
+```
+
+If the app role lacks `CREATEDB`, set `BACKUP_ADMIN_DATABASE_URL` to an admin DSN
+instead of granting it.
+
+### Restore from backup
+
+The restore drops and recreates every table. Stop the writers first.
+
+```bash
+cd /srv/template-gallery
+COMPOSE="docker compose -f deploy/compose.yaml -f deploy/compose.seed.yaml \
+  --env-file deploy/.env.production --profile selfhosted"
+
+# 1. stop writers, open the loopback window
+$COMPOSE stop api worker
+$COMPOSE up -d postgres
+
+# 2. restore (takes a safety dump of current data into $BACKUP_ROOT/pre-restore)
+BACKUP_ROOT=/var/backups/template-gallery \
+DATABASE_URL="postgres://template_app:${POSTGRES_PASSWORD}@127.0.0.1:5432/${POSTGRES_DB}" \
+STORAGE_DIR="$(docker volume inspect template-gallery_storage -f '{{.Mountpoint}}')" \
+  ./deploy/restore.sh --from /var/backups/template-gallery/20261203T021500Z --confirm
+
+# 3. close the port and start again; migrations re-apply anything newer than the backup
+$COMPOSE stop postgres
+docker compose -f deploy/compose.yaml --env-file deploy/.env.production \
+  --profile selfhosted start api worker
+
+# 4. verify
+curl -fsS https://gallery.example.com/api/v1/health | jq .
+```
+
+`--verify-only` checks checksums without restoring. `--force` skips the safety
+dump — only when the current data is known worthless.
+
+If the restore is from before the newest migration, starting the API re-applies
+the missing migrations; that is expected and safe.
+
+## Rotating secrets
+
+### `SESSION_SECRET`
+
+```bash
+NEW=$(openssl rand -hex 32)
+sed -i "s/^SESSION_SECRET=.*/SESSION_SECRET=$NEW/" deploy/.env.production
+docker compose -f deploy/compose.yaml --env-file deploy/.env.production \
+  --profile selfhosted up -d --force-recreate api
+# every admin session is invalid now (cookies fail signature verification);
+# optionally prune dead rows:
+docker compose -f deploy/compose.yaml exec postgres \
+  psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c 'DELETE FROM admin_session WHERE expires_at < now()'
+```
+
+### `ADMIN_PASSWORD`
+
+Same procedure: edit the value, force-recreate `api`. Existing sessions stay
+valid until they expire (24 h) or are revoked; delete their rows or rotate
+`SESSION_SECRET` to force a logout.
+
+### Agent API keys (no downtime, 7-day overlap)
+
+Keys are per-agent and stored hashed. Rotate by minting a new key for the same
+`source_agent`, moving the agent over, then revoking the old one:
+
+```bash
+# with an admin session cookie (log in first; see /api/v1/auth/login)
+curl -sS -b cookies.txt -X POST https://gallery.example.com/api/v1/keys \
+  -H 'Content-Type: application/json' -d '{"source_agent":"my-agent"}' | jq .
+# -> .api_key is shown exactly once
+
+# after the agent has switched
+curl -sS -b cookies.txt -X DELETE https://gallery.example.com/api/v1/keys/<id> -i
+```
+
+### Database password
+
+```bash
+docker compose -f deploy/compose.yaml exec postgres \
+  psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+  -c "ALTER ROLE template_app WITH PASSWORD '<new>'"
+# then update DATABASE_URL in deploy/.env.production and recreate api + worker
+docker compose -f deploy/compose.yaml --env-file deploy/.env.production \
+  --profile selfhosted up -d --force-recreate api worker
+```
+
+### MinIO root credentials
+
+Update `MINIO_ROOT_USER`/`MINIO_ROOT_PASSWORD` in `deploy/.env.production`, then
+`up -d --force-recreate minio` and rotate the `S3_ACCESS_KEY_ID`/`S3_ACCESS_KEY`
+pair used by the app via the MinIO console (`mc admin user add` for a dedicated
+user is preferred over reusing root).
+
+### TLS certificates
+
+Automatic. Caddy renews via ACME and stores state in `caddy_data`. If renewal
+fails, ports 80/443 are the usual cause — check `docker compose logs caddy`.
+
+## Rollback
+
+Images are tagged with `IMAGE_TAG` (set it to the git SHA at release time). A
+rollback redeploys the previous tag:
+
+```bash
+cd /srv/template-gallery
+git checkout <previous-sha>
+IMAGE_TAG=<previous-sha> docker compose -f deploy/compose.yaml \
+  --env-file deploy/.env.production --profile selfhosted build
+IMAGE_TAG=<previous-sha> docker compose -f deploy/compose.yaml \
+  --env-file deploy/.env.production --profile selfhosted up -d
+```
+
+Migrations are forward-only. A rolled-back image runs whatever `migrate.mjs`
+ships with it; applied migrations are skipped by checksum, so an older image
+never undoes a newer schema. If the previous release cannot work against the new
+schema, restore the pre-deploy backup instead (backup + rollback, in that order).
+
+**Never edit a migration that has been applied** — the checksum guard aborts
+startup with a clear error, which is the intended behaviour.
+
+## Troubleshooting
+
+| Symptom | Likely cause | Check |
+|---|---|---|
+| `caddy` restarts, TLS errors | DNS not pointing at the VM, or 80/443 blocked | `docker compose logs caddy`, `dig +short $SITE_ADDRESS` |
+| `api` exits at boot: `ADMIN_PASSWORD is required` | empty or placeholder secret | `deploy/.env.production`, ADR 0003 D3 guard |
+| `api` unhealthy, readiness 503 | DB down, wrong `DATABASE_URL`, or storage dir not writable | `curl /api/v1/health`, `docker compose logs postgres` |
+| `api` exits: `checksum mismatch` | an applied migration file was edited | restore the original file; never edit migrations |
+| `worker` unhealthy | Chromium OOM, or `worker.js` missing (known gap) | `docker compose logs worker`, raise worker memory limit |
+| SPA 404s after deploy | `web` has not republished the volume | `docker compose ps web`, `logs web` |
+| login throttled for everyone | `trustProxy` missing (see above) | `docker compose logs api` — every entry shares the proxy IP |
+| MinIO pull 401 | registry requires auth for community images | override `MINIO_IMAGE`, or use `--profile managed` |

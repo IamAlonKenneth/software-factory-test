@@ -1,0 +1,24 @@
+# Build context exclusions. Docker sends everything not listed here to the
+# daemon; node_modules and local artifacts must never be part of an image.
+.git
+.github
+node_modules
+**/node_modules
+dist
+**/dist
+var
+**/var
+coverage
+**/coverage
+.env
+.env.*
+!.env.example
+deploy/.env.production
+docs
+qa
+*.log
+.DS_Store
+**/*.test.ts
+**/*.test.tsx
+api/test
+web/src/**/*.test.tsx
