@@ -581,7 +581,7 @@ history locally (`git fetch --unshallow` in a shallow clone); CI checks out with
 non-secrets: the self-describing QA fixture in `qa/api-matrix.sh` at `cc1c533`
 (no DB row, no `key_prefix`, no audit mint, 401 from `authenticateApiKey`), the
 old 36-character docs example it was copied from, and the synthetic
-`tg_test_key_…` constant in the producer tests at `4621e4e` (it carries an
+constant in the producer tests at `4621e4e` (it carries an
 inline `gitleaks:allow` only from `c35dc01` onward). The QA fixture stays in
 history **by decision, not oversight**: rewriting history for a value that never
 authenticated buys nothing and breaks every clone. Each fingerprint is scoped to
