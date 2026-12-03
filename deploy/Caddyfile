@@ -60,6 +60,17 @@
 		}
 	}
 
+	# --- Stored assets --------------------------------------------------------
+	# The API serves the storage volume under /media (P3-BUG-2); /assets below is
+	# the Vite build and must stay static. The API sends its own content type,
+	# immutable cache header, nosniff and CORP: cross-origin, so do not add
+	# duplicate headers here.
+	handle /media/* {
+		reverse_proxy api:3000 {
+			header_up X-Real-IP {http.request.remote_host}
+		}
+	}
+
 	# Container/platform health endpoint, independent of the API.
 	handle /healthz {
 		respond "ok" 200

@@ -44,6 +44,16 @@ if [ -z "$CURRENT_SECRET" ] || [ "$CURRENT_SECRET" = "$DEFAULT_SECRET" ] || [ "$
   echo "Generated a random SESSION_SECRET in .env (dev only)."
 fi
 
+# P3-BUG-2: stored assets moved from /assets (which Caddy/Vite serve as the SPA
+# build) to the API's /media route. Upgrade an .env that still has the old value.
+CURRENT_PUBLIC_BASE="$(env_value PUBLIC_BASE_URL)"
+case "$CURRENT_PUBLIC_BASE" in
+  ''|*/assets)
+    set_env_value PUBLIC_BASE_URL 'http://127.0.0.1:3000/media'
+    echo "Set PUBLIC_BASE_URL to http://127.0.0.1:3000/media (stored assets are served under /media)."
+    ;;
+esac
+
 CURRENT_PASSWORD="$(env_value ADMIN_PASSWORD)"
 if [ -z "$CURRENT_PASSWORD" ] || [ "$CURRENT_PASSWORD" = "$DEFAULT_PASSWORD" ] || [ "${#CURRENT_PASSWORD}" -lt 12 ]; then
   cat >&2 <<'EOF'

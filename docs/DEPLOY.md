@@ -176,6 +176,22 @@ Migrations still run at API start; the managed database needs a role that can
 the current tree (see [Known gaps](#known-gaps)); do not flip `STORAGE_DRIVER=s3`
 until the driver lands.
 
+## Stored assets (`/media`)
+
+Stored assets (thumbnails, cached proxy images) are read by the API from
+`STORAGE_DIR` and published under **`/media/*`**; `PUBLIC_BASE_URL` must therefore
+end in `/media` (e.g. `https://gallery.example.com/media`). `deploy/Caddyfile`
+proxies `/media/*` to `api:3000`; `/assets/*` stays the content-hashed Vite build
+and serving the storage volume from it is not supported. No extra Compose volume
+is needed — the `storage` volume is already mounted into `api` and `worker`.
+
+The route sends `Cache-Control: public, max-age=31536000, immutable`,
+`X-Content-Type-Options: nosniff` and `Cross-Origin-Resource-Policy: cross-origin`
+(the preview iframe is `sandbox=""`, so its origin is opaque). With
+`STORAGE_DRIVER=s3` the API answers `501 not_implemented`: expose the bucket with
+a CDN and set `CDN_BASE_URL` (and, if you proxy the same origin, `PUBLIC_BASE_URL`)
+to that origin.
+
 ## Configuration reference
 
 | Variable | Required | Notes |
@@ -190,7 +206,7 @@ until the driver lands.
 | `NODE_ENV` | yes | `production` (enables HSTS + `Secure`/`__Host-` cookies). |
 | `HOST` / `PORT` | yes | `0.0.0.0` / `3000` in containers. |
 | `STORAGE_DRIVER` / `STORAGE_DIR` | yes | `fs` + `/data/storage` for v1. |
-| `PUBLIC_BASE_URL` | yes | Public origin for fs-served assets. |
+| `PUBLIC_BASE_URL` | yes | Public origin for stored assets. Must end in `/media` — the API serves the storage volume there; `/assets` is the Vite build. |
 | `THUMBNAILS` | yes | `off` unless the worker has memory headroom. |
 | `S3_*`, `CDN_BASE_URL`, `WORKER_POLL_MS` | s3 | Reserved for the S3 driver + worker. |
 | `MINIO_ROOT_USER/PASSWORD` | bundled | MinIO admin credentials. |
