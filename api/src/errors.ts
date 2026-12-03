@@ -12,6 +12,7 @@ export type ErrorCode =
   | 'rate_limited'
   | 'bad_gateway'
   | 'gateway_timeout'
+  | 'not_implemented'
   | 'internal'
   | 'service_unavailable';
 
@@ -52,4 +53,13 @@ export function errorEnvelope(
   const error: ErrorEnvelope['error'] = { code, message, request_id: requestId };
   if (details && Object.keys(details).length > 0) error.details = details;
   return { error };
+}
+
+/**
+ * P3-BUG-3: a misconfiguration must read like a message, not a crash. The
+ * entrypoints print this to stderr and exit 1; no stack frame ever reaches the
+ * operator, and the message itself is the actionable part.
+ */
+export function formatStartupError(error: unknown): string {
+  return `Error: ${error instanceof Error ? error.message : String(error)}`;
 }

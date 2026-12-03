@@ -6,7 +6,7 @@ process.env.ADMIN_PASSWORD = 'test-admin-password';
 process.env.SESSION_SECRET = 'test-session-secret-not-for-production';
 process.env.STORAGE_DRIVER = 'fs';
 process.env.STORAGE_DIR = './var/test-storage';
-process.env.PUBLIC_BASE_URL = 'http://127.0.0.1:3000/assets';
+process.env.PUBLIC_BASE_URL = 'http://127.0.0.1:3000/media';
 // Tests never render: no Chromium on this host, and the worker tests inject
 // their own renderer. Keeping it off also documents the API's default gate.
 process.env.THUMBNAILS = 'off';

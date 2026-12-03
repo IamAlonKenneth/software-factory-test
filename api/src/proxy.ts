@@ -380,6 +380,20 @@ async function fetchImage(
         continue;
       }
 
+      // P3-BUG-4: an upstream error status is a gateway failure, not a media
+      // type problem. Judge the status before looking at Content-Type so a
+      // 500 text/html page maps to 502 (with the upstream status in details),
+      // and only a 2xx non-image response maps to 415.
+      if (response.status < 200 || response.status >= 300) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new ApiError(
+          'bad_gateway',
+          502,
+          'The image host returned an error response.',
+          { upstream_status: response.status },
+        );
+      }
+
       const declared = Number(response.headers.get('content-length'));
       if (Number.isFinite(declared) && declared > context.maxBytes) {
         throw new ApiError('payload_too_large', 413, 'The image exceeds the 5 MB proxy limit.');
@@ -439,6 +453,11 @@ function sendImage(reply: FastifyReply, bytes: Buffer, contentType: string): Fas
     .header('content-type', contentType)
     .header('cache-control', PROXY_CACHE_CONTROL)
     .header('x-content-type-options', 'nosniff')
+    // P3-BUG-1: the preview iframe is `sandbox=""`, i.e. an opaque origin, so
+    // helmet's default `same-origin` CORP makes the browser discard the image
+    // even though it fetched it from our origin with 200. Override CORP for
+    // this route only; every other API response keeps `same-origin`.
+    .header('cross-origin-resource-policy', 'cross-origin')
     // No request cookies are forwarded and no Set-Cookie is ever emitted.
     .send(bytes);
 }

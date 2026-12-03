@@ -20,6 +20,7 @@ import { RateLimiter, registerAuthRoutes } from './auth.js';
 import { registerTemplateRoutes } from './routes/templates.js';
 import { registerHealthRoutes } from './routes/health.js';
 import { registerProxyRoutes, type ProxyRouteOptions } from './proxy.js';
+import { registerMediaRoutes } from './media.js';
 import { ApiError, errorEnvelope, type ErrorCode } from './errors.js';
 
 export interface AppConfig {
@@ -164,7 +165,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     isProduction,
     storageDriver: env.STORAGE_DRIVER === 's3' ? 's3' : 'fs',
     storageDir: env.STORAGE_DIR ?? './var/storage',
-    publicBaseUrl: env.PUBLIC_BASE_URL ?? 'http://127.0.0.1:3000/assets',
+    // P3-BUG-2: stored assets are public under the API's /media prefix. `/assets`
+    // belongs to the SPA build and can never resolve a storage key.
+    publicBaseUrl: env.PUBLIC_BASE_URL ?? 'http://127.0.0.1:3000/media',
     s3: loadS3Config(env),
     cdnBaseUrl: env.CDN_BASE_URL?.trim() || null,
     workerPollMs: positiveInt(env.WORKER_POLL_MS, 2000),
@@ -313,6 +316,8 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   registerTemplateRoutes(app, deps);
   // §8.3 — the only outbound fetch path; guards live in proxy.ts.
   registerProxyRoutes(app, deps, options.proxy ?? {});
+  // P3-BUG-2 — public read route for stored assets (`PUBLIC_BASE_URL=/media`).
+  registerMediaRoutes(app, deps);
 
   app.addHook('onClose', async () => {
     if (ownsDb) await db.close();

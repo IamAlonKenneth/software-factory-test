@@ -480,6 +480,104 @@ describe('GET /api/v1/preview/image — guards, in order', () => {
       await ctx.close();
     }
   });
+
+  it('P3-BUG-4: an upstream 5xx maps to 502 with the upstream status, not 415', async () => {
+    const upstream = new Response('<html>internal error</html>', {
+      status: 500,
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+    });
+    const ctx = await proxyApp({ fetchImpl: async () => upstream });
+    try {
+      const response = await inject(ctx, 'https://cdn.example.com/error.png');
+      expect(response.statusCode).toBe(502);
+      expect(response.json().error.code).toBe('bad_gateway');
+      expect(response.json().error.details).toEqual({ upstream_status: 500 });
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('P3-BUG-4: a 404 whose body is an image still maps to 502', async () => {
+    const ctx = await proxyApp({
+      fetchImpl: async () =>
+        new Response(PNG, {
+          status: 404,
+          headers: { 'content-type': 'image/png' },
+        }),
+    });
+    try {
+      const response = await inject(ctx, 'https://cdn.example.com/gone.png');
+      expect(response.statusCode).toBe(502);
+      expect(response.json().error.code).toBe('bad_gateway');
+      expect(response.json().error.details).toEqual({ upstream_status: 404 });
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('P3-BUG-4: a 2xx with a non-image type is still 415', async () => {
+    const ctx = await proxyApp({
+      fetchImpl: async () => imageResponse(Buffer.from('<html>ok</html>'), 'text/html'),
+    });
+    try {
+      const response = await inject(ctx, 'https://cdn.example.com/page.html');
+      expect(response.statusCode).toBe(415);
+      expect(response.json().error.code).toBe('unsupported_media_type');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('P3-BUG-4: a redirect is still followed, and the final 500 maps to 502', async () => {
+    let calls = 0;
+    const ctx = await proxyApp({
+      fetchImpl: async () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://img.example.com/final.png' },
+          });
+        }
+        return new Response('boom', { status: 503, headers: { 'content-type': 'text/plain' } });
+      },
+    });
+    try {
+      const response = await inject(ctx, 'https://cdn.example.com/a.png');
+      expect(response.statusCode).toBe(502);
+      expect(response.json().error.details).toEqual({ upstream_status: 503 });
+    } finally {
+      await ctx.close();
+    }
+  });
+});
+
+describe('P3-BUG-1 — CORP is overridden on the proxy only', () => {
+  it('serves the proxied image with CORP cross-origin', async () => {
+    const ctx = await proxyApp({ fetchImpl: async () => imageResponse() });
+    try {
+      const response = await inject(ctx, 'https://cdn.example.com/assets/abc.png');
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['cross-origin-resource-policy']).toBe('cross-origin');
+      // The other cache/security headers are unchanged.
+      expect(response.headers['cache-control']).toBe(PROXY_CACHE_CONTROL);
+      expect(response.headers['x-content-type-options']).toBe('nosniff');
+      expect(response.headers['set-cookie']).toBeUndefined();
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('keeps helmet\'s same-origin CORP on the ordinary API routes', async () => {
+    const ctx = await makeApp();
+    try {
+      const response = await ctx.app.inject({ method: 'GET', url: '/api/v1/templates' });
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['cross-origin-resource-policy']).toBe('same-origin');
+    } finally {
+      await ctx.close();
+    }
+  });
 });
 
 describe('GET /api/v1/preview/image — cache and response contract', () => {

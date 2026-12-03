@@ -15,6 +15,7 @@ import type { QueryResultRow } from 'pg';
 import { createDb, withTransaction, type Db } from './db.js';
 import { createStorage, type StorageDriver } from './storage/index.js';
 import { loadConfig } from './app.js';
+import { formatStartupError } from './errors.js';
 import { createRenderer, type Renderer } from './renderer.js';
 
 export interface WorkerLogger {
@@ -326,7 +327,7 @@ function isEntrypoint(): boolean {
 
 if (isEntrypoint()) {
   main().catch((error: unknown) => {
-    console.error('thumbnail worker crashed', error);
+    console.error(formatStartupError(error));
     process.exit(1);
   });
 }
