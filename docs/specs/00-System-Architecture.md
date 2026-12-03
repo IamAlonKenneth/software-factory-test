@@ -1128,8 +1128,9 @@ the worker ships; a new publish resets it to `pending`.
 ### 10.1 API keys
 
 - **Format.** `tg_` + 43 characters of unpadded base64url encoding 32 random bytes (256-bit CSPRNG,
-  `crypto.randomBytes(32)`). Example: `tg_9fX3kL0pQrS7uVw2YbN8mZcD1eH4jI6aT`. Regex for display
-  validation: `^tg_[A-Za-z0-9_-]{43}$`.
+  `crypto.randomBytes(32)`). Example (illustrative placeholder — not a real key):
+  `tg_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA`. Regex for display validation:
+  `^tg_[A-Za-z0-9_-]{43}$`.
 - **Hashing.** The DB stores only `key_hash = hex(sha256(raw_key))` plus `key_prefix` (the 8 chars
   after `tg_`) for display. Auth hashes the presented key and looks up by `key_hash` (indexed).
   SHA-256 is sufficient here because the key is a 256-bit random token, not a low-entropy password.

@@ -1,0 +1,22 @@
+# gitleaks fingerprints allowlisted for the history scan (gitleaks git).
+#
+# Each entry is an exact commit:path:rule:line fingerprint for a value that has
+# been verified to be a non-secret. Allowlisting a fingerprint does not weaken
+# the scan: a real key committed anywhere else, or a new committed-then-deleted
+# key, still fails the job. Do NOT add a fingerprint for a live credential --
+# rotate it first, then purge it from history (docs/DEPLOY.md, Secret hygiene).
+
+# docs/specs/00-System-Architecture.md:576 (generic-api-key, commit 1418505) -- old 36-character documentation example (not a key); never authenticated (no DB row, no mint, 401) and corrected in the current tree to a format-correct placeholder
+1418505f912d5ed00391589eb006b8d1a8ddda00:docs/specs/00-System-Architecture.md:generic-api-key:576
+
+# docs/specs/00-System-Architecture.md:1250 (curl-auth-header, commit 1418505) -- old 36-character documentation example (not a key); never authenticated (no DB row, no mint, 401) and corrected in the current tree to a format-correct placeholder
+1418505f912d5ed00391589eb006b8d1a8ddda00:docs/specs/00-System-Architecture.md:curl-auth-header:1250
+
+# docs/specs/00-System-Architecture.md:1255 (generic-api-key, commit 1418505) -- old 36-character documentation example (not a key); never authenticated (no DB row, no mint, 401) and corrected in the current tree to a format-correct placeholder
+1418505f912d5ed00391589eb006b8d1a8ddda00:docs/specs/00-System-Architecture.md:generic-api-key:1255
+
+# packages/producer/test/helpers.ts:4 (generic-api-key, commit 4621e4e) -- synthetic test key constant (16 hex chars after a fixed prefix); authenticates nowhere, hash-checked in tests, carries an inline gitleaks:allow since c35dc01 (this finding predates that comment)
+4621e4e546e25ccf527a70335354dbcfbff2e99e:packages/producer/test/helpers.ts:generic-api-key:4
+
+# qa/api-matrix.sh:61 (curl-auth-header, commit cc1c533) -- self-describing QA fixture (a fixed prefix plus zeros); no api_key row, no key_prefix, no audit_log mint, 401 from authenticateApiKey; replaced by $BAD_KEY in c35dc01 and left in history by decision (no rewrite for a non-credential)
+cc1c53379a41430899c7f0e7b439a34a08728671:qa/api-matrix.sh:curl-auth-header:61

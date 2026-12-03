@@ -540,36 +540,54 @@ Chromium in the base image are versioned together.
   is gitignored and was purged from history — keep both.
 - **Suspicion means rotation.** A value that appears in a file, a paste or a CI
   log is burned: rotate it first (see "Rotating secrets"), then look for its use.
-- **Scan before you push.** CI runs gitleaks on every push and pull request
-  (`secret scan`). Run the same check locally:
+- **Scan before you push.** CI runs two gitleaks passes on every push and pull
+  request (`secret scan`): the working tree and the full git history. Run the
+  same checks locally:
 
 ```bash
 # install the pinned, checksum-verified binary once
 GITLEAKS_VERSION=8.30.1
+tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
 base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
-curl -sSfL -o /tmp/gitleaks.tar.gz \
-  "${base}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+curl -sSfL -o "/tmp/${tarball}" "${base}/${tarball}"
 curl -sSfL -o /tmp/gitleaks_checksums.txt \
   "${base}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
-( cd /tmp && grep " gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz$" \
-    gitleaks_checksums.txt | sha256sum -c - )
-tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+( cd /tmp && grep " ${tarball}$" gitleaks_checksums.txt | sha256sum -c - )
+tar -xzf "/tmp/${tarball}" -C /tmp gitleaks
 sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
 
-# scan the working tree (picks up .gitleaks.toml at the repo root)
-gitleaks detect --no-git --redact -v --source .
+# 1/2 the working tree (picks up .gitleaks.toml at the repo root)
+gitleaks dir --redact -v .
 
-# exactly what CI sees: tracked files only, in a throwaway copy
+# 2/2 the full git history of every ref (catches committed-then-deleted values)
+gitleaks git --redact -v --log-opts="--all" .
+
+# exactly what CI sees for the tree: tracked files only, in a throwaway copy
 work="$(mktemp -d)"
 git archive HEAD | tar -x -C "$work"
-gitleaks detect --no-git --redact -v --source "$work"
+gitleaks dir --redact -v "$work"
 ```
 
-`--no-git` scans files, not history, and it includes gitignored paths. On a
+`gitleaks dir` scans files, not history, and it includes gitignored paths. On a
 developer machine that means `deploy/.env.production`/`.env` are reported — they
 are real secrets on disk, so do **not** allowlist those paths; use the
-`git archive` form for a CI-equivalent run. `.gitleaks.toml` allowlists only
-indirection (`$VAR` references) and `Idempotency-Key` UUIDs, never material.
+`git archive` form for a CI-equivalent tree run. `gitleaks git` needs full
+history locally (`git fetch --unshallow` in a shallow clone); CI checks out with
+`fetch-depth: 0` for the same reason.
+
+`.gitleaks.toml` allowlists only indirection (`$VAR` references) and
+`Idempotency-Key` UUIDs, never material. `.gitleaksignore` holds five exact
+`commit:path:rule:line` fingerprints for values that were verified to be
+non-secrets: the self-describing QA fixture in `qa/api-matrix.sh` at `cc1c533`
+(no DB row, no `key_prefix`, no audit mint, 401 from `authenticateApiKey`), the
+old 36-character docs example it was copied from, and the synthetic
+`tg_test_key_…` constant in the producer tests at `4621e4e` (it carries an
+inline `gitleaks:allow` only from `c35dc01` onward). The QA fixture stays in
+history **by decision, not oversight**: rewriting history for a value that never
+authenticated buys nothing and breaks every clone. Each fingerprint is scoped to
+one commit, file, rule and line, so a real key committed anywhere else — or any
+new committed-then-deleted key — still fails the job. Never add a fingerprint
+for a live credential: rotate it, purge it.
 
 If a real value does surface: rotate it, remove it from the file, purge it from
 history (`git filter-repo`), force-push, and have every clone re-cloned. A
