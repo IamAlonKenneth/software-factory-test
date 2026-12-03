@@ -2,7 +2,11 @@ import { isIP } from 'node:net';
 import { lookup } from 'node:dns/promises';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { AppDeps } from './app.js';
+import { assetSecurityHeaders } from './assetHeaders.js';
+import { applyRateLimitHeaders, RateLimiter } from './auth.js';
+import { requestClientAddress } from './clientAddress.js';
 import { ApiError } from './errors.js';
+import { pinnedFetch, type PinnedAddress } from './pinnedFetch.js';
 import { contentAddress } from './storage/index.js';
 
 /**
@@ -27,6 +31,14 @@ export const PROXY_LIMITS = {
   maxRedirects: 1,
   /** §8.3: `u -> sha256` memo, per process, so repeat views never re-fetch. */
   memoTtlMs: 5 * 60_000,
+  /** M1: bounded URL→hash memo; an unbounded Map was a memory leak. */
+  memoMaxEntries: 500,
+  /** M1: per-client-IP requests per minute on this route. */
+  rateLimitPerMinute: 60,
+  /** M1: simultaneous outbound fetches; past this the route answers 503. */
+  maxConcurrency: 8,
+  /** M1: cache objects written per minute (process-wide). */
+  cacheWritesPerMinute: 60,
 } as const;
 
 const PROXY_USER_AGENT = 'template-gallery-preview-proxy/1.0';
@@ -215,16 +227,27 @@ function forbiddenAddress(): ApiError {
   );
 }
 
+function pinnedOfLiteral(literal: string): PinnedAddress[] {
+  return [{ address: literal, family: isIP(literal) === 6 ? 6 : 4 }];
+}
+
 /**
- * Guard 3: resolve first and refuse if *any* resolved address is blocked. IP
- * literals are judged directly instead of being sent to the resolver.
+ * H2 — Guard 3, resolve once and pin the answer.
+ *
+ * Returns the validated addresses that the fetch may connect to. Name resolution
+ * happens here and *only* here; `pinnedFetch` dials the returned IP through a
+ * `lookup` hook that never consults DNS, so a second (rebinding) answer cannot be
+ * used. IP literals bypass the resolver entirely.
  */
-export async function assertPublicHost(hostname: string, resolveHost: HostResolver): Promise<void> {
+export async function resolvePinnedHost(
+  hostname: string,
+  resolveHost: HostResolver,
+): Promise<PinnedAddress[]> {
   const literal = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
 
   if (isIP(literal) !== 0) {
     if (isBlockedAddress(literal)) throw forbiddenAddress();
-    return;
+    return pinnedOfLiteral(literal);
   }
 
   let addresses: string[];
@@ -236,13 +259,49 @@ export async function assertPublicHost(hostname: string, resolveHost: HostResolv
   if (addresses.length === 0 || addresses.some((address) => isBlockedAddress(address))) {
     throw forbiddenAddress();
   }
+
+  const pinned: PinnedAddress[] = [];
+  for (const address of addresses) {
+    const version = isIP(address);
+    if (version === 0) throw forbiddenAddress();
+    const entry: PinnedAddress = { address, family: version === 6 ? 6 : 4 };
+    if (!pinned.some((candidate) => candidate.address === entry.address)) pinned.push(entry);
+  }
+  return pinned;
+}
+
+/**
+ * Guard 3: resolve first and refuse if *any* resolved address is blocked. IP
+ * literals are judged directly instead of being sent to the resolver.
+ */
+export async function assertPublicHost(hostname: string, resolveHost: HostResolver): Promise<void> {
+  await resolvePinnedHost(hostname, resolveHost);
 }
 
 // ---------------------------------------------------------------------------
 // Fetch with redirects, timeouts and a size cap
 // ---------------------------------------------------------------------------
 
-export type ProxyFetch = (url: string, init: RequestInit) => Promise<Response>;
+/**
+ * The injectable network hop. `pinned` is the address the guard validated: the
+ * production implementation may only connect to it (H2). Test stubs may ignore it.
+ */
+export type ProxyFetch = (
+  url: string,
+  init: RequestInit,
+  pinned?: readonly PinnedAddress[],
+) => Promise<Response>;
+
+/**
+ * H2 — production fetch. Refuses to connect when the caller did not supply a
+ * validated address, so there is no path that lets Node resolve the name again.
+ */
+const defaultProxyFetch: ProxyFetch = async (url, init, pinned) => {
+  if (!pinned || pinned.length === 0) {
+    throw new ApiError('bad_gateway', 502, 'The image host was not validated.');
+  }
+  return pinnedFetch(url, init, pinned);
+};
 
 class ConnectTimeoutError extends Error {}
 class TotalTimeoutError extends Error {}
@@ -317,6 +376,7 @@ interface FetchContext {
 
 async function fetchImageOnce(
   url: URL,
+  pinned: readonly PinnedAddress[],
   controller: AbortController,
   context: FetchContext,
 ): Promise<Response> {
@@ -327,11 +387,15 @@ async function fetchImageOnce(
     context.connectTimeoutMs,
   );
   try {
-    return await context.fetchImpl(url.toString(), {
-      redirect: 'manual',
-      signal: controller.signal,
-      headers: { accept: 'image/*', 'user-agent': PROXY_USER_AGENT },
-    });
+    return await context.fetchImpl(
+      url.toString(),
+      {
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: { accept: 'image/*', 'user-agent': PROXY_USER_AGENT },
+      },
+      pinned,
+    );
   } finally {
     clearTimeout(connectTimer);
   }
@@ -350,6 +414,8 @@ async function fetchImage(
   let hops = 0;
 
   for (;;) {
+    // H2: resolve once per hop and pin the answer to this particular request.
+    const pinned = await resolvePinnedHost(current.hostname, context.resolveHost);
     const controller = new AbortController();
     const totalTimer = setTimeout(
       () => controller.abort(new TotalTimeoutError()),
@@ -357,7 +423,7 @@ async function fetchImage(
     );
 
     try {
-      const response = await fetchImageOnce(current, controller, context);
+      const response = await fetchImageOnce(current, pinned, controller, context);
 
       if (isRedirect(response.status)) {
         if (hops >= context.maxRedirects) {
@@ -373,9 +439,9 @@ async function fetchImage(
         } catch {
           throw new ApiError('bad_gateway', 502, 'The image URL redirected to an invalid location.');
         }
-        // The hop is re-validated exactly like the original URL (scheme + IP).
+        // The hop is re-validated exactly like the original URL (scheme + IP);
+        // its own pinned address is resolved at the top of the next iteration.
         current = validateProxyUrl(next.toString(), { allowInsecure: context.allowInsecure });
-        await assertPublicHost(current.hostname, context.resolveHost);
         hops += 1;
         continue;
       }
@@ -435,8 +501,58 @@ export interface ProxyCacheEntry {
   expiresAt: number;
 }
 
+/**
+ * M1 — bounded URL→sha256 memo. The audit found a plain `Map` that grew for the
+ * process lifetime (one entry per distinct URL). This is a small LRU with a hard
+ * entry cap and a TTL; lookups refresh recency, writes evict the oldest entry.
+ */
+export class ProxyMemo {
+  private readonly entries = new Map<string, ProxyCacheEntry>();
+
+  constructor(
+    private readonly maxEntries: number = PROXY_LIMITS.memoMaxEntries,
+    private readonly ttlMs: number = PROXY_LIMITS.memoTtlMs,
+  ) {}
+
+  get(url: string, now: number = Date.now()): ProxyCacheEntry | undefined {
+    const entry = this.entries.get(url);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= now) {
+      this.entries.delete(url);
+      return undefined;
+    }
+    // LRU: re-insert so the freshest key is last.
+    this.entries.delete(url);
+    this.entries.set(url, entry);
+    return entry;
+  }
+
+  set(
+    url: string,
+    value: { key: string; contentType: string },
+    now: number = Date.now(),
+  ): void {
+    if (this.maxEntries <= 0) return;
+    this.entries.delete(url);
+    this.entries.set(url, { ...value, expiresAt: now + this.ttlMs });
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+  }
+
+  delete(url: string): void {
+    this.entries.delete(url);
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+}
+
 export interface ProxyRouteOptions {
-  /** Injectable network hop. Tests pass a stub; production uses global fetch. */
+  /** Injectable network hop. Tests pass a stub; production pins the validated IP. */
   fetchImpl?: ProxyFetch;
   /** Injectable DNS. Tests pass a stub so no lookup leaves the process. */
   resolveHost?: HostResolver;
@@ -445,21 +561,35 @@ export interface ProxyRouteOptions {
   totalTimeoutMs?: number;
   maxBytes?: number;
   now?: () => number;
-  memo?: Map<string, ProxyCacheEntry>;
+  /** Injectable memo (tests inspect its size); defaults to a bounded LRU. */
+  memo?: ProxyMemo;
+  memoMaxEntries?: number;
+  memoTtlMs?: number;
+  /** M1 limits; default to `PROXY_LIMITS`, overridable from config/env. */
+  rateLimitPerMinute?: number;
+  maxConcurrency?: number;
+  cacheWritesPerMinute?: number;
 }
 
 function sendImage(reply: FastifyReply, bytes: Buffer, contentType: string): FastifyReply {
-  return reply
+  const assetHeaders = assetSecurityHeaders(contentType);
+  reply
     .header('content-type', contentType)
     .header('cache-control', PROXY_CACHE_CONTROL)
-    .header('x-content-type-options', 'nosniff')
     // P3-BUG-1: the preview iframe is `sandbox=""`, i.e. an opaque origin, so
     // helmet's default `same-origin` CORP makes the browser discard the image
     // even though it fetched it from our origin with 200. Override CORP for
     // this route only; every other API response keeps `same-origin`.
     .header('cross-origin-resource-policy', 'cross-origin')
-    // No request cookies are forwarded and no Set-Cookie is ever emitted.
-    .send(bytes);
+    // H1: sandbox CSP on every proxied image, and SVG forced to download, so
+    // this public URL cannot be opened as a script-executing document.
+    .header('content-security-policy', assetHeaders['content-security-policy']!)
+    .header('x-content-type-options', assetHeaders['x-content-type-options']!);
+  if (assetHeaders['content-disposition']) {
+    reply.header('content-disposition', assetHeaders['content-disposition']);
+  }
+  // No request cookies are forwarded and no Set-Cookie is ever emitted.
+  return reply.send(bytes);
 }
 
 export function registerProxyRoutes(
@@ -468,7 +598,8 @@ export function registerProxyRoutes(
   options: ProxyRouteOptions = {},
 ): void {
   const context: FetchContext = {
-    fetchImpl: options.fetchImpl ?? (globalThis.fetch as ProxyFetch),
+    // H2: the production hop only ever dials the pinned, validated address.
+    fetchImpl: options.fetchImpl ?? defaultProxyFetch,
     resolveHost: options.resolveHost ?? defaultResolveHost,
     allowInsecure: options.allowInsecure ?? deps.config.allowInsecureProxy,
     connectTimeoutMs: options.connectTimeoutMs ?? PROXY_LIMITS.connectTimeoutMs,
@@ -476,8 +607,23 @@ export function registerProxyRoutes(
     maxBytes: options.maxBytes ?? PROXY_LIMITS.maxBytes,
     maxRedirects: PROXY_LIMITS.maxRedirects,
   };
-  const memo = options.memo ?? new Map<string, ProxyCacheEntry>();
+  const memo =
+    options.memo ??
+    new ProxyMemo(
+      options.memoMaxEntries ?? deps.config.proxyMemoMaxEntries,
+      options.memoTtlMs ?? deps.config.proxyMemoTtlMs,
+    );
   const now = options.now ?? Date.now;
+  const perIpLimiter = new RateLimiter(
+    options.rateLimitPerMinute ?? deps.config.proxyRateLimitPerMinute,
+    60_000,
+  );
+  const writeLimiter = new RateLimiter(
+    options.cacheWritesPerMinute ?? deps.config.proxyCacheWritesPerMinute,
+    60_000,
+  );
+  const maxConcurrency = options.maxConcurrency ?? deps.config.proxyMaxConcurrency;
+  let inFlight = 0;
 
   app.get(PROXY_PATH, async (request, reply) => {
     const query = (request.query ?? {}) as { u?: unknown };
@@ -485,26 +631,54 @@ export function registerProxyRoutes(
     // Guards 1–2: shape and scheme.
     const url = validateProxyUrl(query.u, { allowInsecure: context.allowInsecure });
 
+    // M1: per-client-IP request budget (the proxy is unauthenticated).
+    const clientIp = requestClientAddress(request, deps.config.trustProxy);
+    const limit = perIpLimiter.consume(`proxy:${clientIp}`);
+    if (!limit.allowed) {
+      applyRateLimitHeaders(reply, limit);
+      throw new ApiError(
+        'rate_limited',
+        429,
+        'Too many image proxy requests from this client. Try again shortly.',
+      );
+    }
+
     // Cache hit: serve the stored bytes, no DNS, no outbound request.
     const memoKey = url.toString();
-    const cached = memo.get(memoKey);
-    if (cached && cached.expiresAt > now()) {
+    const cached = memo.get(memoKey, now());
+    if (cached) {
       const stored = await deps.storage.get(cached.key);
       if (stored) return sendImage(reply, stored, cached.contentType);
       memo.delete(memoKey);
     }
 
-    // Guard 3: resolve and refuse private/reserved targets.
-    await assertPublicHost(url.hostname, context.resolveHost);
+    // M1: global in-flight ceiling. Saturation is a fast 503, never a queue and
+    // never a cache/DB write.
+    if (inFlight >= maxConcurrency) {
+      reply.header('retry-after', '1');
+      throw new ApiError(
+        'service_unavailable',
+        503,
+        'The image proxy is at capacity. Retry shortly.',
+      );
+    }
 
-    // Guards 4–7 while fetching.
-    const { bytes, contentType } = await fetchImage(url, context);
+    inFlight += 1;
+    try {
+      // Guard 3 (inside fetchImage, once per hop) + guards 4–7 while fetching.
+      const { bytes, contentType } = await fetchImage(url, context);
 
-    // Content-addressed cache: the key is sha256(bytes), never the URL.
-    const key = `assets/${contentAddress(bytes)}`;
-    await deps.storage.put(key, bytes, contentType);
-    memo.set(memoKey, { key, contentType, expiresAt: now() + PROXY_LIMITS.memoTtlMs });
+      // Content-addressed cache: the key is sha256(bytes), never the URL.
+      // M1: storage writes are capped per minute so a flood cannot fill the volume.
+      if (writeLimiter.consume('proxy:cache-write').allowed) {
+        const key = `assets/${contentAddress(bytes)}`;
+        await deps.storage.put(key, bytes, contentType);
+        memo.set(memoKey, { key, contentType }, now());
+      }
 
-    return sendImage(reply, bytes, contentType);
+      return sendImage(reply, bytes, contentType);
+    } finally {
+      inFlight -= 1;
+    }
   });
 }

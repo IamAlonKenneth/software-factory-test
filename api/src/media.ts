@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import type { AppDeps } from './app.js';
+import { assetSecurityHeaders } from './assetHeaders.js';
 import { ApiError } from './errors.js';
 import { assertSafeKey } from './storage/keys.js';
 
@@ -87,12 +88,21 @@ export function registerMediaRoutes(app: FastifyInstance, deps: AppDeps): void {
     const bytes = await deps.storage.get(key);
     if (!bytes) rejectKey(key);
 
-    return reply
-      .header('content-type', mediaContentType(key))
+    const contentType = mediaContentType(key);
+    const assetHeaders = assetSecurityHeaders(contentType);
+    reply
+      .header('content-type', contentType)
       .header('cache-control', MEDIA_CACHE_CONTROL)
-      .header('x-content-type-options', 'nosniff')
+      // H1: every stored asset is a document-inert, sandboxed response; an SVG
+      // is additionally forced to download so `/media/*.svg` cannot run script
+      // at our origin when opened top-level.
+      .header('content-security-policy', assetHeaders['content-security-policy']!)
+      .header('x-content-type-options', assetHeaders['x-content-type-options']!)
       // Opaque-origin iframe (sandbox="") must be allowed to embed the bytes.
-      .header('cross-origin-resource-policy', MEDIA_CORP)
-      .send(bytes);
+      .header('cross-origin-resource-policy', MEDIA_CORP);
+    if (assetHeaders['content-disposition']) {
+      reply.header('content-disposition', assetHeaders['content-disposition']);
+    }
+    return reply.send(bytes);
   });
 }

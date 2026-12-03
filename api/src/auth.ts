@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Db } from './db.js';
 import type { AppDeps } from './app.js';
+import { requestClientAddress } from './clientAddress.js';
 import { ApiError } from './errors.js';
 
 export const API_KEY_HEADER = 'x-api-key';
@@ -231,9 +232,10 @@ interface KeyListItem {
 const UUID_LITERAL =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function loginLimitKey(request: FastifyRequest): string {
-  return `login:${request.ip}`;
-}
+/** Per-IP bucket (unchanged: 5 failures / 15 min). */
+export const LOGIN_FAILURE_LIMIT = 5;
+/** M2: process-wide ceiling, high enough not to lock a single operator out. */
+export const LOGIN_GLOBAL_KEY = 'login:global';
 
 export function registerAuthRoutes(app: FastifyInstance, deps: AppDeps): void {
   const cookieName = adminCookieName(deps.config.isProduction);
@@ -251,11 +253,17 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AppDeps): void {
       },
     },
     async (request, reply) => {
-      const limitKey = loginLimitKey(request);
+      const clientIp = requestClientAddress(request, deps.config.trustProxy);
+      const limitKey = `login:${clientIp}`;
 
-      // SECURITY H2: five failures per IP per 15 minutes; the next attempt is 429
-      // even if it carries the correct password. A success resets the counter.
-      if (deps.loginLimiter.isBlocked(limitKey)) {
+      // SECURITY H2 + M2: five failures per client per 15 minutes, plus a global
+      // ceiling. Behind Caddy, TRUST_PROXY=true makes the per-client bucket real
+      // again (the right-most X-Forwarded-For hop); the global ceiling stays high
+      // enough that a single operator is never locked out by it.
+      const blocked =
+        deps.loginLimiter.isBlocked(limitKey) ||
+        deps.loginGlobalLimiter.isBlocked(LOGIN_GLOBAL_KEY);
+      if (blocked) {
         applyRateLimitHeaders(reply, deps.loginLimiter.snapshot(limitKey));
         throw new ApiError(
           'rate_limited',
@@ -267,7 +275,9 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AppDeps): void {
       const expected = deps.config.adminPassword;
       const given = request.body.password;
       if (!expected || !safeEqual(sha256Hex(given), sha256Hex(expected))) {
-        applyRateLimitHeaders(reply, deps.loginLimiter.consume(limitKey));
+        const perIp = deps.loginLimiter.consume(limitKey);
+        deps.loginGlobalLimiter.consume(LOGIN_GLOBAL_KEY);
+        applyRateLimitHeaders(reply, perIp);
         throw new ApiError('unauthenticated', 401, 'Invalid admin password.');
       }
 
@@ -276,7 +286,7 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AppDeps): void {
       await deps.db.query(
         `INSERT INTO admin_session (id, expires_at, ip_hash)
          VALUES ($1, now() + ($2 || ' seconds')::interval, $3)`,
-        [sessionId, String(ADMIN_SESSION_TTL_SECONDS), sha256Hex(request.ip)],
+        [sessionId, String(ADMIN_SESSION_TTL_SECONDS), sha256Hex(clientIp)],
       );
 
       reply.setCookie(cookieName, sessionId, {

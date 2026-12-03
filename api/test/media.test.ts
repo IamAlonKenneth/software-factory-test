@@ -176,6 +176,45 @@ describe('path traversal is impossible (P3-BUG-2)', () => {
   });
 });
 
+describe('H1 — stored assets are sandboxed and SVG is forced to download', () => {
+  it('sends the sandbox CSP on every asset and no download prompt for a PNG', async () => {
+    const ctx = await makeApp();
+    try {
+      const key = `assets/${createHash('sha256').update(PNG).digest('hex')}.png`;
+      await putAsset(ctx, key, PNG, 'image/png');
+
+      const response = await ctx.app.inject({ method: 'GET', url: `${MEDIA_PREFIX}/${key}` });
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['content-security-policy']).toBe("sandbox; default-src 'none'");
+      expect(response.headers['x-content-type-options']).toBe('nosniff');
+      expect(response.headers['cross-origin-resource-policy']).toBe(MEDIA_CORP);
+      expect(response.headers['content-disposition']).toBeUndefined();
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('forces an SVG asset to download so /media/*.svg cannot run script as a document', async () => {
+    const ctx = await makeApp();
+    try {
+      const svg = Buffer.from(
+        '<svg xmlns="http://www.w3.org/2000/svg"><script>document.title="pwn"</script></svg>',
+      );
+      const key = `assets/${createHash('sha256').update(svg).digest('hex')}.svg`;
+      await putAsset(ctx, key, svg, 'image/svg+xml');
+
+      const response = await ctx.app.inject({ method: 'GET', url: `${MEDIA_PREFIX}/${key}` });
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['content-type']).toBe('image/svg+xml');
+      expect(response.headers['content-security-policy']).toBe("sandbox; default-src 'none'");
+      expect(response.headers['content-disposition']).toBe('attachment; filename="image.svg"');
+      expect(response.headers['x-content-type-options']).toBe('nosniff');
+    } finally {
+      await ctx.close();
+    }
+  });
+});
+
 describe('PUBLIC_BASE_URL now points at /media (P3-BUG-2)', () => {
   it('defaults to http://127.0.0.1:3000/media and builds <base>/<key>', () => {
     const config = loadConfig({

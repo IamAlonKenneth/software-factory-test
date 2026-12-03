@@ -129,6 +129,47 @@ describe('loadConfig — image proxy policy (ADR 0004 D1)', () => {
   });
 });
 
+describe('loadConfig — proxy limits and trusted proxy (M1/M2)', () => {
+  it('defaults every limit and keeps TRUST_PROXY off', () => {
+    const config = loadConfig({ ...VALID });
+    expect(config.trustProxy).toBe(false);
+    expect(config.proxyRateLimitPerMinute).toBe(60);
+    expect(config.proxyMaxConcurrency).toBe(8);
+    expect(config.proxyMemoMaxEntries).toBe(500);
+    expect(config.proxyMemoTtlMs).toBe(300_000);
+    expect(config.proxyCacheWritesPerMinute).toBe(60);
+    expect(config.loginGlobalLimit).toBe(50);
+  });
+
+  it('reads TRUST_PROXY only for the literal "true"', () => {
+    expect(loadConfig({ ...VALID, TRUST_PROXY: 'true' }).trustProxy).toBe(true);
+    expect(loadConfig({ ...VALID, TRUST_PROXY: 'TRUE' }).trustProxy).toBe(false);
+    expect(loadConfig({ ...VALID, TRUST_PROXY: '1' }).trustProxy).toBe(false);
+  });
+
+  it('reads the limit overrides and ignores junk/zero', () => {
+    const config = loadConfig({
+      ...VALID,
+      PROXY_RATE_LIMIT_PER_MINUTE: '5',
+      PROXY_MAX_CONCURRENCY: '2',
+      PROXY_MEMO_MAX_ENTRIES: '10',
+      PROXY_MEMO_TTL_MS: '1000',
+      PROXY_CACHE_WRITES_PER_MINUTE: '3',
+      LOGIN_GLOBAL_LIMIT_FAILURES: '7',
+    });
+    expect(config.proxyRateLimitPerMinute).toBe(5);
+    expect(config.proxyMaxConcurrency).toBe(2);
+    expect(config.proxyMemoMaxEntries).toBe(10);
+    expect(config.proxyMemoTtlMs).toBe(1000);
+    expect(config.proxyCacheWritesPerMinute).toBe(3);
+    expect(config.loginGlobalLimit).toBe(7);
+
+    const junk = loadConfig({ ...VALID, PROXY_MAX_CONCURRENCY: 'nope', PROXY_RATE_LIMIT_PER_MINUTE: '0' });
+    expect(junk.proxyMaxConcurrency).toBe(8);
+    expect(junk.proxyRateLimitPerMinute).toBe(60);
+  });
+});
+
 describe('loadConfig — WEB_BASE_URL for template page URLs (P3-BUG-5)', () => {
   it('defaults to the Vite dev server outside production', () => {
     expect(loadConfig({ ...VALID, WEB_BASE_URL: undefined }).webBaseUrl).toBe(

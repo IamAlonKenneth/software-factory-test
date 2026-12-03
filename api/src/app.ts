@@ -53,6 +53,16 @@ export interface AppConfig {
    * forced off in production regardless of the environment variable.
    */
   allowInsecureProxy: boolean;
+  /** M2: trust `X-Forwarded-For` from the single Caddy hop. Default false. */
+  trustProxy: boolean;
+  /** M1: image-proxy limits (all overridable from env with these defaults). */
+  proxyRateLimitPerMinute: number;
+  proxyMaxConcurrency: number;
+  proxyMemoMaxEntries: number;
+  proxyMemoTtlMs: number;
+  proxyCacheWritesPerMinute: number;
+  /** M2: global login-failure ceiling per 15 minutes (per-IP stays at 5). */
+  loginGlobalLimit: number;
 }
 
 export interface AppDeps {
@@ -62,6 +72,8 @@ export interface AppDeps {
   limiter: RateLimiter;
   /** Failures-only limiter for POST /auth/login (5 per 15 minutes per IP). */
   loginLimiter: RateLimiter;
+  /** M2: global login-failure ceiling so one IP cannot lock everyone out. */
+  loginGlobalLimiter: RateLimiter;
 }
 
 declare module 'fastify' {
@@ -216,6 +228,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     thumbnails: env.THUMBNAILS === 'on' ? 'on' : 'off',
     // ADR 0004 D1: http is a local-dev convenience only. Production ignores it.
     allowInsecureProxy: !isProduction && env.ALLOW_INSECURE_PROXY === 'true',
+    // M2: behind Caddy every socket peer is the proxy, so the login bucket is
+    // shared unless the proxy-supplied client address is trusted. Off by default
+    // (a client could otherwise spoof its own bucket); required behind Caddy.
+    trustProxy: env.TRUST_PROXY === 'true',
+    // M1: image-proxy limits. Sane defaults; documented in .env.example.
+    proxyRateLimitPerMinute: positiveInt(env.PROXY_RATE_LIMIT_PER_MINUTE, 60),
+    proxyMaxConcurrency: positiveInt(env.PROXY_MAX_CONCURRENCY, 8),
+    proxyMemoMaxEntries: positiveInt(env.PROXY_MEMO_MAX_ENTRIES, 500),
+    proxyMemoTtlMs: positiveInt(env.PROXY_MEMO_TTL_MS, 5 * 60_000),
+    proxyCacheWritesPerMinute: positiveInt(env.PROXY_CACHE_WRITES_PER_MINUTE, 60),
+    loginGlobalLimit: positiveInt(env.LOGIN_GLOBAL_LIMIT_FAILURES, 50),
   };
 }
 
@@ -288,6 +311,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     config,
     limiter: new RateLimiter(),
     loginLimiter: new RateLimiter(5, 15 * 60_000),
+    // M2: high enough that a single operator never trips it; it only caps a
+    // distributed brute force. Never reset on success.
+    loginGlobalLimiter: new RateLimiter(config.loginGlobalLimit, 15 * 60_000),
   };
 
   app.decorate('appDeps', deps);
@@ -307,7 +333,11 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
   });
 
   app.addHook('onSend', async (_request, reply, payload) => {
-    reply.header('content-security-policy', "frame-ancestors 'none'");
+    // H1: asset routes set their own sandbox CSP; never clobber it with the
+    // API's frame-ancestors policy.
+    if (!reply.hasHeader('content-security-policy')) {
+      reply.header('content-security-policy', "frame-ancestors 'none'");
+    }
     return payload;
   });
 
