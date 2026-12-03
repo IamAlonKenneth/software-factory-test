@@ -1,19 +1,9 @@
 import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
+import { DEV_SECURITY_HEADERS } from './devSecurityHeaders';
 
-// SECURITY M3. Dev needs 'unsafe-inline' for the React refresh preamble and the
-// Vite client; production (`web/public/_headers` + docs/deploy/security-headers.md)
-// drops it. frame-ancestors 'none' is the literal form of helmet's frameguard on
-// the API, since only the SPA serves documents.
-const DEV_SECURITY_HEADERS = {
-  'Content-Security-Policy':
-    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; " +
-    "img-src 'self' data:; font-src 'self'; connect-src 'self' ws:; " +
-    "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
-  'X-Content-Type-Options': 'nosniff',
-  'X-Frame-Options': 'DENY',
-  'Referrer-Policy': 'no-referrer',
-};
+// Dev/preview security headers live in `devSecurityHeaders.ts` (SECURITY M3 +
+// P3-BUG-6: dev `img-src` admits the :3000 API origin; production stays 'self').
 
 export default defineConfig({
   plugins: [react()],
