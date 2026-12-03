@@ -216,26 +216,54 @@ at `/media`.
 | `PUBLIC_BASE_URL` | yes | Public origin for stored assets. Must end in `/media` — the API serves the storage volume there; `/assets` is the Vite build. |
 | `WEB_BASE_URL` | yes (production) | Origin of the SPA; publish returns `${WEB_BASE_URL}/t/<slug>`. Defaults to `http://127.0.0.1:5173` in dev and startup fails in production without it. |
 | `THUMBNAILS` | yes | `off` unless the worker has memory headroom. |
+| `TRUST_PROXY` | yes | **`true` in Compose** — read the client address from Caddy's `X-Forwarded-For`; default `false` (local dev). |
+| `PROXY_*`, `LOGIN_GLOBAL_LIMIT_FAILURES` | recommended | Image-proxy limits and the login global ceiling; defaults are sane, see [Image proxy limits](#image-proxy-limits). |
 | `S3_*`, `CDN_BASE_URL`, `WORKER_POLL_MS` | s3 | Reserved for the S3 driver + worker. |
 | `MINIO_ROOT_USER/PASSWORD` | bundled | MinIO admin credentials. |
 | `BACKUP_ROOT`, `BACKUP_S3_URL`, `RETENTION_*` | backups | Read by the scripts, not by containers. |
 
-## Required follow-up: trusted proxy (`api/src/app.ts`)
+## Trusted proxy (`TRUST_PROXY=true` is required behind Caddy)
 
-`deploy/Caddyfile` sets `X-Forwarded-For`/`X-Forwarded-Proto`, but Fastify ignores
-them until `trustProxy` is enabled in `api/src/app.ts` (the
-`FastifyServerOptions` object, ~line 159). This is an application change, outside
-this work order. Impact until it lands:
+`deploy/Caddyfile` sets `X-Forwarded-For`/`X-Forwarded-Proto`; Caddy has no
+`trusted_proxies`, so it *replaces* a client-supplied `X-Forwarded-For` with the
+address it observed. The API still must be told to read it, otherwise every
+request is attributed to the proxy:
 
 - `request.ip` is Caddy's container address, so the login throttle (5 failures /
   15 min, per IP) is one global bucket — one attacker can lock the admin out.
 - `admin_session.ip_hash` records the proxy, making the audit trail useless.
 - Request logs attribute all traffic to the proxy.
 
-The fix is a single option: `trustProxy: true` (safe because the API port is not
-published and Caddy is its only peer), ideally driven by `TRUST_PROXY` so local
-development is unchanged. `deploy/.env.production.example` already carries
-`TRUST_PROXY=true`, which is inert until the option exists.
+**The app reads `TRUST_PROXY` (default `false`). Set `TRUST_PROXY=true` in
+`deploy/.env.production` — it is required for this topology.** When it is true the
+client address comes from the right-most untrusted `X-Forwarded-For` hop, and the
+per-IP login bucket plus `admin_session.ip_hash` use the real client. Local
+development keeps the default `false`: the API port is directly reachable there,
+so a client could otherwise spoof its own bucket.
+
+Independently of `TRUST_PROXY`, logins also have a **global** failure ceiling
+(`LOGIN_GLOBAL_LIMIT_FAILURES`, default 50 per 15 minutes). It is high enough that
+a single operator never trips it; it only bounds a distributed brute force.
+
+## Image proxy limits
+
+`/api/v1/preview/image` is unauthenticated and fetches arbitrary images, so the
+API enforces limits per process (all configurable, see `.env.example`):
+
+| Variable | Default | Effect |
+|---|---|---|
+| `PROXY_RATE_LIMIT_PER_MINUTE` | 60 | Per-client-IP requests per minute on the proxy (429 past it, cache hits included). |
+| `PROXY_MAX_CONCURRENCY` | 8 | Simultaneous outbound fetches; past it the route answers `503 service_unavailable` immediately (no queue, no storage write). |
+| `PROXY_MEMO_MAX_ENTRIES` | 500 | Hard cap on the URL→sha256 memo (LRU, oldest evicted). |
+| `PROXY_MEMO_TTL_MS` | 300000 | Memo entry lifetime. |
+| `PROXY_CACHE_WRITES_PER_MINUTE` | 60 | New storage objects per minute; past it the image is still served but not cached, so a flood cannot fill the `storage` volume. |
+
+Proxied images and `/media/*` assets are served with
+`Content-Security-Policy: sandbox; default-src 'none'` and
+`X-Content-Type-Options: nosniff`; `image/svg+xml` additionally carries
+`Content-Disposition: attachment; filename="image.svg"`. That keeps them inert for
+`<img>` consumers while making a top-level document view unable to run script at
+the site origin — do not remove these headers at the edge.
 
 ## Known gaps
 
@@ -243,8 +271,7 @@ development is unchanged. `deploy/.env.production.example` already carries
 |---|---|---|
 | `S3Storage` is a stub (`api/src/storage/index.ts`) | `STORAGE_DRIVER=s3` fails every write; MinIO/R2 cannot be used yet | S3 + worker work order |
 | `api/dist/worker.js` does not exist yet | the worker container exits with `MODULE_NOT_FOUND` until the worker lands; the API and gallery are unaffected (`THUMBNAILS=off`) | S3 + worker work order |
-| `trustProxy` missing | see above | API change |
-| CI `audit` job is red on Fastify 4 advisories | expected until the Fastify 5 upgrade (ADR 0004 D2) lands | dependency upgrade work order |
+| Worker image is only statically validated in CI | no Docker daemon on the CI host, so the `--prod` runtime tree and the Playwright/Chromium pairing are proven on the deploy host by the pre-release checks above; a broken build surfaces there | ops / deploy |
 | MinIO image registry churn | MinIO stopped publishing community images to Docker Hub; the pinned tag lives on `quay.io` and some networks get 401 for anonymous pulls. Override `MINIO_IMAGE` with a verified mirror, or use the managed profile. | ops |
 | Worker healthcheck is process-based | it proves the process exists, not that renders succeed; add a heartbeat endpoint when the worker lands | S3 + worker work order |
 
@@ -456,6 +483,97 @@ user is preferred over reusing root).
 
 Automatic. Caddy renews via ACME and stores state in `caddy_data`. If renewal
 fails, ports 80/443 are the usual cause — check `docker compose logs caddy`.
+
+## Pre-release checks (before tagging)
+
+The image builds are offline-capable on purpose: no `RUN pnpm audit` gate, because
+a registry outage must not break a rebuild. Audit the trees that actually ship,
+from the repo root, before you tag:
+
+```bash
+# 1. Production dependency tree of the API image (and the rest of the workspace).
+pnpm audit --prod --audit-level=high
+
+# 2. The worker runtime tree. deploy/Dockerfile.worker promotes the pinned
+#    Playwright devDependency into its production tree, so step 1 cannot see
+#    it. Resolve the same tree in a throwaway copy and audit that:
+work="$(mktemp -d)"
+cp package.json pnpm-lock.yaml pnpm-workspace.yaml "$work"/
+mkdir -p "$work/api" "$work/web" "$work/packages/producer"
+cp api/package.json "$work/api/"
+cp web/package.json "$work/web/"
+cp packages/producer/package.json "$work/packages/producer/"
+(
+  cd "$work"
+  pnpm install --frozen-lockfile --prod --filter api
+  pnpm add --filter api --prod --save-prod --save-exact \
+    playwright@1.55.1 --config.frozen-lockfile=false
+  pnpm audit --prod --audit-level=high
+)
+```
+
+Both audits run in CI (`audit (production trees)`); neither replaces a real
+build. On a host with the image built, also prove the dev tree is gone:
+
+```bash
+docker run --rm --entrypoint sh template-gallery-worker:"$IMAGE_TAG" -c '
+  set -e
+  ! ls /app/node_modules/.pnpm | grep -qE "^(vitest|tinypool|typescript|tsx)@"
+  node -p "require.resolve(\"playwright\")"'
+```
+
+Keep `PLAYWRIGHT_VERSION` identical in `.github/workflows/ci.yml`,
+`api/package.json`, `deploy/Dockerfile.worker` and `deploy/compose.yaml`. CI's
+`deploy artifacts` job fails the build if they drift; a mismatch otherwise shows
+up at runtime as `Executable doesn't exist`, because the npm package and the
+Chromium in the base image are versioned together.
+
+## Secret hygiene
+
+- **Environment only.** `SESSION_SECRET`, `ADMIN_PASSWORD`, `POSTGRES_PASSWORD`,
+  `MINIO_ROOT_PASSWORD` and agent API keys live in `deploy/.env.production` on
+  the host (mode `600`) or in the platform's secret store. They are never
+  written into the repo, a Dockerfile, a Compose file, a test fixture or a doc.
+- **Never in evidence.** QA/security evidence files, screenshots, request
+  captures and logs must contain variable names, not expanded values. That is
+  how C1 happened: `qa/evidence/` captured a live-format API key. The directory
+  is gitignored and was purged from history — keep both.
+- **Suspicion means rotation.** A value that appears in a file, a paste or a CI
+  log is burned: rotate it first (see "Rotating secrets"), then look for its use.
+- **Scan before you push.** CI runs gitleaks on every push and pull request
+  (`secret scan`). Run the same check locally:
+
+```bash
+# install the pinned, checksum-verified binary once
+GITLEAKS_VERSION=8.30.1
+base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+curl -sSfL -o /tmp/gitleaks.tar.gz \
+  "${base}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+curl -sSfL -o /tmp/gitleaks_checksums.txt \
+  "${base}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+( cd /tmp && grep " gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz$" \
+    gitleaks_checksums.txt | sha256sum -c - )
+tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
+
+# scan the working tree (picks up .gitleaks.toml at the repo root)
+gitleaks detect --no-git --redact -v --source .
+
+# exactly what CI sees: tracked files only, in a throwaway copy
+work="$(mktemp -d)"
+git archive HEAD | tar -x -C "$work"
+gitleaks detect --no-git --redact -v --source "$work"
+```
+
+`--no-git` scans files, not history, and it includes gitignored paths. On a
+developer machine that means `deploy/.env.production`/`.env` are reported — they
+are real secrets on disk, so do **not** allowlist those paths; use the
+`git archive` form for a CI-equivalent run. `.gitleaks.toml` allowlists only
+indirection (`$VAR` references) and `Idempotency-Key` UUIDs, never material.
+
+If a real value does surface: rotate it, remove it from the file, purge it from
+history (`git filter-repo`), force-push, and have every clone re-cloned. A
+rewrite in one clone is not a purge.
 
 ## Rollback
 

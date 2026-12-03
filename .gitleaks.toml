@@ -1,0 +1,23 @@
+# Secret scanning configuration for the CI `secret scan` job and local runs.
+# See docs/DEPLOY.md ("Secret hygiene") for the exact commands.
+#
+# Extends the upstream default rule set. The allowlists below cover indirection
+# and non-secret request metadata only — never a literal credential. If a scan
+# fires on a real value: rotate it first, then purge it from files and history.
+
+[extend]
+useDefault = true
+
+# `X-Api-Key: $TG_API_KEY` in docs and QA scripts is a variable reference.
+# The capture is `${VAR}`/`$VAR`, not material, so a literal key still fails.
+[[allowlists]]
+description = "shell/CI variable references, not secrets"
+regexTarget = "secret"
+regexes = ['''^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$''']
+
+# Idempotency-Key is a request-scoped UUID (see the API contract). The generic
+# keyword detector fires because the header name contains "Key".
+[[allowlists]]
+description = "Idempotency-Key UUIDs in request examples"
+regexTarget = "line"
+regexes = ['''(?i)Idempotency-Key["']?[ \t]*:[ \t]*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}''']

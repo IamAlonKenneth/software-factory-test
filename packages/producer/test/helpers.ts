@@ -1,7 +1,7 @@
 import type { TemplateInput } from '../src/types.js';
 
 export const BASE = 'http://127.0.0.1:3000/api/v1';
-export const KEY = 'tg_test_key_0123456789abcdef';
+export const KEY = 'tg_test_key_0123456789abcdef'; // gitleaks:allow — synthetic test key, authenticates nowhere
 
 export const input = (overrides: Partial<TemplateInput> = {}): TemplateInput => ({
   slug: 'welcome-email',

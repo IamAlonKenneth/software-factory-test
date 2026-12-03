@@ -576,7 +576,7 @@ Request:
 POST /api/v1/templates HTTP/1.1
 Host: gallery.example.com
 Content-Type: application/json
-X-Api-Key: tg_9fX3kL0pQrS7uVw2YbN8mZcD1eH4jI6aT
+X-Api-Key: $TG_API_KEY
 Idempotency-Key: 8f14e45f-ceea-4a2e-8b1c-3a1f5e9d2b77
 ```
 
@@ -1375,7 +1375,7 @@ computes it.
 ```bash
 curl -X POST "https://gallery.example.com/api/v1/templates" \
   -H "Content-Type: application/json" \
-  -H "X-Api-Key: tg_9fX3kL0pQrS7uVw2YbN8mZcD1eH4jI6aT" \
+  -H "X-Api-Key: $TG_API_KEY" \
   -H "Idempotency-Key: 8f14e45f-ceea-4a2e-8b1c-3a1f5e9d2b77" \
   -d '{
     "slug": "welcome-email",

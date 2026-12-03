@@ -177,7 +177,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile.worker
       args:
-        PLAYWRIGHT_VERSION: "1.49.1"
+        PLAYWRIGHT_VERSION: "1.55.1"
     image: template-gallery-worker:${IMAGE_TAG:-local}
     profiles: *all-profiles
     restart: unless-stopped

@@ -2,12 +2,18 @@ name: CI
 
 # Runs on every push and pull request:
 #   test          — install, migrate, unit/integration tests, build
-#   audit         — production dependency audit (high/critical fail the build)
+#   audit         — production dependency audits: the repo tree and the worker
+#                   runtime tree (high/critical fail the build)
+#   secrets       — gitleaks over the working tree; any finding fails the build
 #   deploy-config — static validation of the deploy artifacts (no daemon needed
 #                   to validate; `docker compose config` and `caddy validate`)
 #
-# NOTE: the audit job is expected to be red until the Fastify 4 -> 5 upgrade
-# lands (ADR 0004 D2). That is the gate working: do not add --ignore to it.
+# Required branch-protection checks for `main` (Settings -> Branches):
+#   "test + build", "audit (production trees)", "secret scan", "deploy artifacts"
+# CI cannot enforce that list by itself; the repository settings must.
+#
+# Do not add --ignore to either audit: a vulnerable production dependency is a
+# release blocker, not a warning.
 
 on:
   push:
@@ -30,6 +36,11 @@ env:
   SESSION_SECRET: ci-session-secret-not-a-real-secret-000000
   NODE_ENV: test
   THUMBNAILS: "off"
+  # Single source of truth for the worker browser stack. Must match the
+  # `playwright` devDependency in api/package.json, the ARG default in
+  # deploy/Dockerfile.worker and the build arg in deploy/compose.yaml; the
+  # `deploy artifacts` job fails the build if they drift.
+  PLAYWRIGHT_VERSION: "1.55.1"
 
 jobs:
   test:
@@ -100,9 +111,9 @@ jobs:
           if-no-files-found: warn
 
   audit:
-    name: audit (production tree)
+    name: audit (production trees)
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -120,8 +131,59 @@ jobs:
 
       # --prod limits the audit to the dependency tree that ships in the image;
       # --audit-level=high fails the job on high and critical advisories only.
-      - name: pnpm audit --prod
+      - name: pnpm audit --prod (repo tree)
         run: pnpm audit --prod --audit-level=high
+
+      # The worker image promotes the pinned Playwright devDependency into its
+      # production tree (deploy/Dockerfile.worker, prod-deps stage), so the
+      # repo-level --prod audit above cannot see it. Resolve the same tree in a
+      # throwaway copy and audit that: a vulnerable worker runtime fails CI.
+      - name: pnpm audit --prod (worker runtime tree)
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          cp package.json pnpm-lock.yaml pnpm-workspace.yaml "$work"/
+          mkdir -p "$work/api" "$work/web" "$work/packages/producer"
+          cp api/package.json "$work/api/"
+          cp web/package.json "$work/web/"
+          cp packages/producer/package.json "$work/packages/producer/"
+          cd "$work"
+          pnpm install --frozen-lockfile --prod --filter api
+          pnpm add --filter api --prod --save-prod --save-exact \
+            "playwright@${PLAYWRIGHT_VERSION}" --config.frozen-lockfile=false
+          pnpm audit --prod --audit-level=high
+
+  secrets:
+    name: secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Pinned binary plus the release's published checksum: unlike a
+      # third-party action, the scanner cannot change under us (finding L4).
+      - name: Install gitleaks 8.30.1
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+        run: |
+          set -euo pipefail
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          curl -sSfL --retry 3 -o /tmp/gitleaks.tar.gz \
+            "${base}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL --retry 3 -o /tmp/gitleaks_checksums.txt \
+            "${base}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          ( cd /tmp && grep " gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz$" \
+              gitleaks_checksums.txt | sha256sum -c - )
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+
+      # --no-git scans the working tree (files that are staged but never
+      # committed included); --redact keeps a finding out of the job log. The
+      # allowlists in .gitleaks.toml cover only indirection, never material.
+      - name: gitleaks detect (working tree)
+        run: gitleaks detect --no-git --redact -v --source .
 
   deploy-config:
     name: deploy artifacts
@@ -178,32 +240,81 @@ jobs:
             caddy:2.10.0-alpine \
             caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 
-      - name: Validate Dockerfiles (pinned bases, required directives)
+      - name: Validate Dockerfiles (pinned bases, prod-only runtime, pinned playwright)
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          import json
+          import os
           import pathlib
           import re
           import sys
 
           failures = []
+
+          def read(path):
+              return pathlib.Path(path).read_text(encoding="utf-8")
+
           for name, required in (
-              ("Dockerfile.api", ("USER app", "HEALTHCHECK", "NODE_ENV=production")),
-              ("Dockerfile.worker", ("USER pwuser", "HEALTHCHECK", "playwright")),
+              (
+                  "Dockerfile.api",
+                  ("USER app", "HEALTHCHECK", "NODE_ENV=production", "--frozen-lockfile --prod"),
+              ),
+              (
+                  "Dockerfile.worker",
+                  (
+                      "USER pwuser",
+                      "HEALTHCHECK",
+                      "playwright",
+                      "--frozen-lockfile --prod",
+                      "pnpm add --filter api --prod",
+                  ),
+              ),
               ("Dockerfile.web", ("HEALTHCHECK", "publish-web")),
           ):
-              path = pathlib.Path("deploy") / name
-              text = path.read_text(encoding="utf-8")
+              text = read(pathlib.Path("deploy") / name)
               for needle in required:
                   if needle not in text:
                       failures.append(f"{name}: missing {needle!r}")
-              for image in re.findall(r"^FROM\s+(\S+)", text, re.MULTILINE):
+              for image in re.findall(r"(?m)^FROM\s+(\S+)", text):
+                  # `FROM deps AS build` refers to an earlier stage, not a registry
+                  # image; only real image references need a tag or digest.
+                  if image in re.findall(r"(?im)^FROM\s+\S+\s+AS\s+(\S+)", text):
+                      continue
                   if image.endswith(":latest"):
                       failures.append(f"{name}: floating tag {image}")
                   if ":" not in image and "@" not in image:
                       failures.append(f"{name}: unpinned base {image}")
+              # M3 regression guard: an install in the final (runtime) stage
+              # must be production-only, otherwise the dev tree ships again.
+              runtime = re.split(r"(?m)^FROM ", text)[-1]
+              for line in runtime.splitlines():
+                  if "pnpm install" in line and "--prod" not in line:
+                      failures.append(
+                          f"{name}: runtime stage runs 'pnpm install' without --prod"
+                      )
               print(f"{name}: {len(text.splitlines())} lines, bases pinned")
+
+          # One browser stack version everywhere (CI env, api pin, Dockerfile
+          # ARG, Compose build arg). Drift here is how the worker ends up with a
+          # Playwright package that does not match its Chromium.
+          expected = os.environ.get("PLAYWRIGHT_VERSION", "")
+          if not expected:
+              failures.append("PLAYWRIGHT_VERSION is not set in the workflow env")
+          else:
+              pin = json.loads(read("api/package.json")).get("devDependencies", {}).get("playwright")
+              if pin != expected:
+                  failures.append(f"api/package.json playwright {pin!r} != {expected!r}")
+              match = re.search(r"^ARG PLAYWRIGHT_VERSION=(\S+)$", read("deploy/Dockerfile.worker"), re.MULTILINE)
+              if not match or match.group(1) != expected:
+                  failures.append(
+                      f"Dockerfile.worker PLAYWRIGHT_VERSION {match.group(1) if match else None!r} != {expected!r}"
+                  )
+              if f'PLAYWRIGHT_VERSION: "{expected}"' not in read("deploy/compose.yaml"):
+                  failures.append(f"deploy/compose.yaml build arg != PLAYWRIGHT_VERSION {expected!r}")
+
           if failures:
               print("\n".join(failures), file=sys.stderr)
               sys.exit(1)
+          print(f"playwright pin consistent: {expected}")
           PY

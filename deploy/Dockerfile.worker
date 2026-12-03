@@ -9,42 +9,89 @@
 # Base image choice: mcr.microsoft.com/playwright already contains Chromium and
 # every shared library it needs, so the build never depends on a browser
 # download at image-build time. Keep PLAYWRIGHT_VERSION in lockstep with the
-# `playwright` version resolved in pnpm-lock.yaml; a mismatch fails at runtime
-# with "Executable doesn't exist", not at build time.
+# `playwright` pin in api/package.json and the build arg in deploy/compose.yaml;
+# the CI `deploy artifacts` job cross-checks all three. A mismatch fails at
+# runtime with "Executable doesn't exist", not at build time.
 #
 # Size and memory: expect ~1.5-2 GB and a 768 MB container limit (Compose).
 # Chromium is the dominant cost; this image is deliberately NOT used for the API.
+#
+# Supply chain: the runtime image contains the api production tree plus the
+# single Playwright package it needs — no vitest/tinypool/typescript/tsx
+# (security audit M3). Full build tooling stays in the `build` stage only.
 
-ARG PLAYWRIGHT_VERSION=1.49.1
-FROM mcr.microsoft.com/playwright:v${PLAYWRIGHT_VERSION}-noble AS base
-
+ARG PLAYWRIGHT_VERSION=1.55.1
 ARG PNPM_VERSION=12.15.0
+
+# ---------------------------------------------------------------------------
+# base: toolchain shared by the build and prod-deps stages
+# ---------------------------------------------------------------------------
+FROM mcr.microsoft.com/playwright:v${PLAYWRIGHT_VERSION}-noble AS base
+ARG PNPM_VERSION
 ENV PNPM_HOME=/pnpm \
     PATH=/pnpm:$PATH \
-    CI=true \
-    NODE_ENV=production \
-    STORAGE_DIR=/data/storage \
-    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
-
+    CI=true
 RUN corepack enable && corepack prepare "pnpm@${PNPM_VERSION}" --activate
 WORKDIR /app
 
+# ---------------------------------------------------------------------------
+# build: full dependency tree (tsc, @types, vitest) — build tooling only.
+# Nothing from this stage's node_modules is copied into the runtime image.
+# ---------------------------------------------------------------------------
+FROM base AS build
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY api/package.json api/
 COPY web/package.json web/
-
-# Full dependency tree on purpose: the worker's Playwright binding may live in
-# devDependencies (it must not be a dependency of the API image), and the image
-# is dominated by Chromium anyway. Do not "optimise" this to --prod without
-# moving playwright into api dependencies first.
 RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
     pnpm install --frozen-lockfile
-
 COPY api ./api
 COPY scripts ./scripts
-RUN pnpm --filter api build \
- && mkdir -p /data/storage \
+RUN pnpm --filter api build
+
+# ---------------------------------------------------------------------------
+# prod-deps: production tree only.
+#
+# Playwright is a devDependency of the api workspace so the API image stays
+# browser-free (ADR 0004 D3) and test tooling never ships. The worker needs the
+# binding at runtime, so promote exactly the pinned version into production
+# dependencies inside this throwaway stage: pnpm reuses the lockfile's integrity
+# hash, and the version matches the Chromium baked into the base image.
+# ---------------------------------------------------------------------------
+FROM base AS prod-deps
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY api/package.json api/
+COPY web/package.json web/
+RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
+    pnpm install --frozen-lockfile --prod --filter api
+# CI=true makes `install` frozen by default; `add` must be allowed to edit this
+# throwaway manifest/lockfile copy to move the pin out of devDependencies.
+RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
+    pnpm add --filter api --prod --save-prod --save-exact \
+      "playwright@${PLAYWRIGHT_VERSION}" --config.frozen-lockfile=false
+
+# ---------------------------------------------------------------------------
+# runtime: Playwright base (Chromium + system libs), no pnpm, no dev tree
+# ---------------------------------------------------------------------------
+FROM mcr.microsoft.com/playwright:v${PLAYWRIGHT_VERSION}-noble AS runtime
+LABEL org.opencontainers.image.title="template-gallery-worker" \
+      org.opencontainers.image.description="Template Gallery thumbnail worker (Chromium)" \
+      org.opencontainers.image.licenses="UNLICENSED"
+
+ENV NODE_ENV=production \
+    STORAGE_DIR=/data/storage \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
+WORKDIR /app
+RUN mkdir -p /data/storage \
  && chown -R pwuser:pwuser /data/storage /app
+
+# Production dependency tree (pnpm's virtual store + per-package symlinks).
+COPY --from=prod-deps --chown=pwuser:pwuser /app/node_modules ./node_modules
+COPY --from=prod-deps --chown=pwuser:pwuser /app/api/node_modules ./api/node_modules
+COPY --from=prod-deps --chown=pwuser:pwuser /app/package.json ./package.json
+COPY --from=prod-deps --chown=pwuser:pwuser /app/api/package.json ./api/package.json
+
+COPY --from=build --chown=pwuser:pwuser /app/api/dist ./api/dist
 
 USER pwuser
 
